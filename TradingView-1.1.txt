@@ -1,0 +1,9 @@
+[b]1.1 · Steadier Bitcoin levels in Bar Replay[/b]
+
+A CME Bitcoin level can stay put while its dashed line moves on your spot chart. That happens when the price difference between futures and spot changes.
+
+Cross LIQ now uses the median of up to three consecutive futures-to-spot ratios measured at matching 30-minute closes on BTCUSD and BTCUSDT pairs in both directions. This reduces jumps from a single unusual close and avoids relying on intermediate 15-minute bars that replay can skip. A missed match pauses the projection until the next shared close.
+
+[b]Stabilize Bitcoin spot levels with 30m closes[/b] is on by default for intervals that divide 30 minutes evenly, including 1m, 5m, 15m and 30m. The estimate can lag a change in the futures premium. Turn the setting off to use the original 15-minute conversion.
+
+Other intervals and all ETF pairs, including BTC1!/IBIT, keep their existing conversion. Sweep and reclaim rules are unchanged.

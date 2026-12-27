@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1 (2026-12-27)
+
+[Source at tv-CrossLIQ-v1.1](https://github.com/345-strategies/cross-market-liquidity/blob/tv-CrossLIQ-v1.1/Cross_Market_Liquidity.pine)
+
+- Stabilize projections between CME Bitcoin futures and BTCUSD or BTCUSDT on chart intervals that divide 30 minutes evenly. Both directions use up to three consecutive confirmed half-hour ratios. A missing match pauses projection and restarts the window.
+- Apply the same calculation to the last eligible match before a sweep. Source prices, sweep and reclaim rules, and ETF conversion settings stay unchanged.
+- To use the previous conversion on Bitcoin spot pairs, disable **Stabilize Bitcoin spot levels with 30m closes**.
+- Share the high and low calculations for swing points, daily references, gaps, and weekly and monthly levels to fit the Pine compiler limit.
+
 ## 1.0 (2026-12-27)
 
 First public release by SpinTrades under the Mozilla Public License 2.0.

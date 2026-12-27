@@ -10,6 +10,8 @@ The indicator supports **41 futures and ETF pairs** including ES/SPY, NQ/QQQ, RT
 
 Open the [public script by SpinTrades](https://www.tradingview.com/script/ze4M6eSX-Cross-Market-Liquidity-Levels-Sweeps-ES-SPY-NQ-QQQ/) and select **Use on chart**. To work with a local copy, paste [Cross_Market_Liquidity.pine](Cross_Market_Liquidity.pine) into a new indicator in TradingView’s Pine Editor, save it and select **Add to chart**. The script has no external Pine library imports.
 
+If the lines move independently when you zoom, open **Cross LIQ → Pin to scale** and select the same price scale as the chart symbol. [TradingView’s scale guide](https://www.tradingview.com/support/solutions/43000775579-indicator-moves-separately-or-is-not-attached-to-the-price/) shows the available choices. Dashed labels display the other market’s original price. Hover over one to see the equivalent chart price.
+
 ## Start with SPY and ES
 
 1. For the published example, use standard 30-minute candles on `AMEX:SPY` with regular hours and dividend adjustment off.
@@ -53,10 +55,12 @@ The [pair directory](PAIRS.md) lists all 41 built-in relationships. Only one com
 
 On an exact BTCUSD or BTCUSDT ticker, the venue on the chart pairs with CME:BTC1!. On the futures chart choose the same venue in **BTC1! comparison**. The default there is NASDAQ:IBIT. Perpetual suffixes are excluded. A separate ratio is measured for the chosen feed.
 
-- The default ratio is the futures close divided by the fund or Bitcoin close at a shared 15-minute timestamp. Divide a futures level by the ratio on the fund chart. Multiply in the other direction. The result rounds to the chart tick.
+- For ETF pairs the default ratio is the futures close divided by the fund close at a shared 15-minute timestamp. Divide a futures level by the ratio on the fund chart. Multiply in the other direction. The result rounds to the chart tick.
+- **Stabilize Bitcoin spot levels with 30m closes** is on by default for BTCUSD and BTCUSDT paired with CME Bitcoin futures, in either direction. On intervals that divide 30 minutes evenly (including 1m, 5m, 15m and 30m), the script samples the two confirmed closes on the hour and half hour. It uses the middle of the last three consecutive futures-to-spot ratios, the average of two during warm-up, or the single available ratio after a gap. A missing half-hour match pauses the map until a fresh match. A sweep guide uses only samples available before the break.
+- This filter reduces the effect of a single unusual close but can lag a real change in the futures premium. The original price on the label and the source market's sweep and reclaim tests are independent of this filter. Turn stabilization off to use the 15-minute settings. Other intervals and BTC1!/IBIT keep the 15-minute settings.
 - On an eligible dated replay, subtract the verified adjustment from the adjusted futures level before dividing by the dated ratio. Hover for the contract and offset.
 - **Held** means a final common ETF-session rate is being reused. The four-day cutoff is a maximum. A missing new session match can stop it earlier. Bitcoin comparisons using BTCUSD or BTCUSDT require fresh data. IBIT follows ETF hours.
-- **Smooth conversion** uses the median of up to three matches. Leave it off for reproducible replay steps. Rolling funds, stale prices and different sessions can all move the estimate.
+- **Smooth 15m conversion** uses the median of up to three matches when Bitcoin stabilization is inactive. Leave this separate setting off for reproducible replay steps. Rolling funds, stale prices and different sessions can all move the estimate.
 
 ## Detection and timing
 
@@ -82,12 +86,13 @@ Up to 28 calendar days of recent events are rebuilt at startup in dated mode. St
 
 ## Verify a change
 
-Use standard candles, matching sessions and the same back-adjustment settings on both charts. Turn smoothing off. Compare at a shared, closed 15-minute bar.
+Use standard candles, matching sessions and the same back-adjustment settings on both charts. For a single-close comparison, turn off both smoothing options and compare at a shared, closed 15-minute bar.
 
 1. Divide the futures close by the ETF close. Check that the Data Window conversion matches. A futures level of 5,900 at a ratio of 10 should sit at 590.00 on the ETF. Reverse the calculation on the futures chart. For a verified dated replay, first remove the adjustment shown in the tooltip.
 2. Step through a break on the source chart. A touch leaves the level active. A wick through it retires the level, even if the other market misses the estimate. Check that a later change in the rate leaves the old sweep guide in place.
 3. Compare a reclaim on five- and thirty-minute charts. The containing candle can have a different start time. Compare the source close in the tooltip.
 4. Toggle **Show reclaim triangles**. Confirm only the triangles change. Switch to **Chart only**. Paired levels, paired markers and the conversion should disappear. The chart’s own price levels should stay in place.
+5. On a 30-minute BTCUSD chart with stabilization on, record the futures close divided by the spot close for three consecutive matched bars. Compare the middle value after sorting with the Data Window. Step forward and reload at the same confirmed timestamp to compare the results.
 
 ## Automated tests
 
@@ -98,11 +103,11 @@ npm --prefix tests ci
 npm --prefix tests test
 ```
 
-The tests run sections of the released Pine source with PineTS and synthetic candles. They check pair selection in both directions, price conversion and the placement of reclaim markers across timeframes. Use the chart checks above to verify live data, rendering and Bar Replay.
+The tests run sections of the released Pine source with PineTS and synthetic candles. They check pair selection in both directions, chart tick rounding, the Bitcoin median and its reset after a missed match, pre-sweep pricing and the placement of reclaim markers across timeframes. Use the chart checks above to verify live data, rendering and Bar Replay.
 
 ## Publication and license
 
-[TradingView.txt](TradingView.txt) contains the published description in TradingView BBCode. The [changelog](CHANGELOG.md) links the release to its source tag.
+[TradingView.txt](TradingView.txt) contains the original listing description. [TradingView-1.1.txt](TradingView-1.1.txt) contains the published Bitcoin update in TradingView BBCode. The [changelog](CHANGELOG.md) links the release to its source tag.
 
 Copyright © 2026 SpinTrades. Licensed under the [Mozilla Public License 2.0](LICENSE).
 

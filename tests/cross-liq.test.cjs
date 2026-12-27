@@ -54,6 +54,7 @@ const routes = setup + `
 plot(mapOn, "enabled")
 plot(otherId, "peer")
 plot(lastMatchMinute, "cutoff")
+plot(rateInterval, "interval")
 plot(f_equivalent(489.16, 0.13752326), "price")
 plot(f_equivalent(90, 0), "invalid")
 `;
@@ -69,6 +70,7 @@ test('all 41 documented pairs route both ways and round to the chart tick', asyn
       assert(last('enabled'), id);
       assert.equal(last('peer'), id === future ? fund : future, id);
       assert.equal(last('cutoff'), cutoff, id);
+      assert.equal(last('interval'), 15 * minute, id);
       const raw = id === future ? 489.16 * 0.13752326 : 489.16 / 0.13752326;
       assert(Math.abs(last('price') - Math.round(raw / tick) * tick) < 1e-8, id);
       assert(Number.isNaN(last('invalid')), id);
@@ -83,6 +85,7 @@ test('Bitcoin preserves the spot venue and excludes perpetual and secondary cont
     const cash = await run(routes, spot, 15, properties);
     assert(cash.last('enabled'));
     assert.equal(cash.last('peer'), btc);
+    assert.equal(cash.last('interval'), 30 * minute);
     const selected = routes.replace('input.symbol("NASDAQ:IBIT"', `input.symbol("${spot}"`);
     assert.equal((await run(selected, btc)).last('peer'), spot);
     assert(!(await run(routes, spot + '.P', 15, properties)).last('enabled'));
@@ -92,10 +95,54 @@ test('Bitcoin preserves the spot venue and excludes perpetual and secondary cont
   }
 });
 
+test('Bitcoin uses the 15-minute setting when stabilization is off or the chart cannot align', async () => {
+  const spot = 'COINBASE:BTCUSD';
+  const feed = { type: 'crypto', basecurrency: 'BTC' };
+  const off = routes.replace('bool steadyBTC = input.bool(true', 'bool steadyBTC = input.bool(false');
+  assert.equal((await run(off, spot, 30, feed)).last('interval'), 15 * minute);
+  for (const frame of [20, 60]) {
+    assert.equal((await run(routes, spot, frame, feed)).last('interval'), 15 * minute);
+  }
+});
+
 const sweep = setup
   + section('var array<int> rateTimes', 'type QuarterClose')
   + section('type SweepMark', 'f_fiveEvents() =>')
   + section('f_observe(int stamp', 'bool reclaimedLow = false');
+
+test('Bitcoin uses consecutive half-hour matches and prices a sweep with its prior rate', async () => {
+  // The fourth match replaces the oldest sample. A misaligned fifth close
+  // pauses the map. The next match starts a new window on either chart.
+  const code = sweep.replace('input.symbol("NASDAQ:IBIT"', 'input.symbol("COINBASE:BTCUSD"') + `
+int i = int(bar_index * timeframe.in_seconds() / 1800)
+float sample = i == 0 ? 1.00 : i == 1 ? 1.12 : i == 2 ? 1.02 : i == 3 ? 1.04 : 1.08
+float peer = syminfo.type == "futures" ? close / sample : close * sample
+int stamp = i == 4 ? time_close - 60000 : time_close
+[at, rate, _, _, _, _] = f_btcPairs(time_close, stamp, peer)
+[_, current] = f_basis(time_close)
+[_, prior] = f_basis(time_close - FIVE)
+plot(at, "match")
+plot(rate, "rate")
+plot(current, "current")
+plot(prior, "prior")
+`;
+  const expected = [1, 1.06, 1.02, 1.04, NaN, 1.08];
+  for (const frame of [15, 30]) {
+    for (const id of ['COINBASE:BTCUSD', 'CME:BTC1!']) {
+      const feed = id === 'CME:BTC1!' ? {} : { type: 'crypto', basecurrency: 'BTC' };
+      const { bars, plots } = await run(code, id, frame, feed);
+      const value = (name, i) => plots[name].data[i].value;
+      for (const [i, rate] of expected.entries()) {
+        const index = (i + 1) * (30 / frame) - 1;
+        assert.equal(value('match', index), Number.isNaN(rate) ? NaN : bars[index].closeTime);
+        assert.equal(value('rate', index), rate);
+        assert.equal(value('current', index), rate);
+        assert.equal(value('prior', index), expected[i - 1] ?? NaN);
+        if (frame === 15) assert(Number.isNaN(value('match', index - 1)));
+      }
+    }
+  }
+});
 
 // Feed one daily sweep and twelve five-minute closes. The later 15-minute
 // conversion would move the old guide if it were applied retroactively.
