@@ -1,0 +1,2288 @@
+//@version=6
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MPL-2.0
+// © SpinTrades
+//
+// Cross-Market Liquidity Levels & Sweeps | Release 1.0
+// A price-action model of potential liquidity across two markets.
+// The script infers levels from candles. It has no order book data.
+//
+// Reading the chart
+//   Solid lines belong to this chart. Dashed lines belong to the paired
+//   symbol. Active estimates move with synchronized 15-minute closes.
+//   A sweep requires a strict break on the originating market. A touch
+//   suffices to fill a separate prior-close gap reference.
+//   Five-minute closes confirm reclaims. Triangles flag these closes.
+//
+//   Gap low and Gap high identify a confirmed session extreme while
+//   the opening gap is still open on this intraday chart.
+// Source layout
+//   1. Pair routing and display settings
+//   2. Hourly swings, daily legs and weekly/monthly reference levels
+//   3. Per-market ranking, clustering and gap tracking
+//   4. Source snapshots and dated contract checks for index ETF replay
+//   5. Synchronized rates and projection into chart prices
+//   6. Chart rendering, source alerts and reclaim markers
+//
+// Clock conventions
+//   Each market uses its own sessions. Display times are New York time.
+//   Lines can extend back to the candle that formed a level. Recognition
+//   occurs later. A historical sweep guide only uses a conversion that
+//   was available by the start of the break's five-minute bar.
+
+indicator("Cross-Market Liquidity Levels & Sweeps - ES/SPY, NQ/QQQ", shorttitle = "Cross LIQ", overlay = true, max_lines_count = 150, max_labels_count = 100, max_boxes_count = 32, dynamic_requests = true, calc_bars_count = 16000)
+
+// 1. Pair routing and display settings
+const string pairGroup = "Futures ↔ ETFs & Bitcoin"
+string view = input.string("Both", "Liquidity to show", options = ["Both", "Other market only", "Chart only"], group = pairGroup, tooltip = "Solid levels belong to this chart. Dashed levels come from the paired market and use this chart's price scale. Only the market that created a level can sweep it. Chart only disables paired data and alerts.")
+bool customPair = input.bool(false, "Use a custom pair", group = pairGroup, tooltip = "Select a USD ETF and its 1! future, or BTCUSD / BTCUSDT and CME:BTC1!.")
+string btcComparison = input.symbol("NASDAQ:IBIT", "BTC1! comparison", active = not customPair, group = pairGroup, tooltip = "Choose IBIT or a spot BTCUSD / BTCUSDT venue for CME:BTC1!.")
+string customETF = input.symbol("AMEX:SPY", "Custom ETF or Bitcoin feed", active = customPair, group = pairGroup)
+string customFuture = input.symbol("CME_MINI:ES1!", "Custom future (1!)", active = customPair, group = pairGroup)
+bool useAdjusted = input.bool(true, "Match B-ADJ on the futures chart", group = pairGroup, tooltip = "On an ETF or Bitcoin feed, match the back-adjustment setting on the futures chart. Use electronic futures hours and regular ETF hours without dividend adjustment. On older SPY, QQQ, IWM and DIA replays this also verifies the dated contract. Paired levels update at chart close in dated mode.")
+bool keepRate = input.bool(true, "Hold the last conversion between sessions", group = pairGroup, tooltip = "Only the last joint session close can carry, up to four days. Excludes Bitcoin.")
+bool smoothRate = input.bool(false, "Smooth conversion with up to 3 matched closes", group = pairGroup, tooltip = "Off uses the latest shared 15-minute close. On uses the median of up to three matched ratios. Replay can skip intermediate closes when stepping quickly, which can change the median after a reload.")
+bool showRate = input.bool(true, "Show conversion ratio and time", group = pairGroup, tooltip = "Show the futures-to-fund or futures-to-Bitcoin ratio with its last matched close in Eastern time. Held rates and data warnings remain visible.")
+int crossOffset = input.int(12, "Mapped label offset (bars)", minval = 1, maxval = 80, group = pairGroup, tooltip = "Bars to the right when both markets are shown.")
+string sweepMode = input.string("D/W/M", "Mark other market sweeps", options = ["D/W/M", "Gap only", "Off"], group = pairGroup, tooltip = "Mark daily, weekly and monthly breaks in the paired market. Gap only filters markers to levels beside open gaps. A short dashed guide uses a rate available before the break. Unmapped means no eligible rate. Off hides these markers and disables reclaims. Separate sweep alerts remain available.")
+bool showReclaimTriangles = input.bool(true, "Show reclaim triangles", group = pairGroup, tooltip = "Reclaim triangles are not trade signals. They mark five-minute closes back across a swept level in the paired market. Hiding them keeps sweep guides, tooltip times and reclaim alerts active.")
+int reclaimBars = input.int(3, "Reclaim window after sweep (5m bars)", minval = 0, maxval = 12, group = pairGroup, tooltip = "An up triangle marks a 5-minute close back above a swept low. A down triangle marks a close back below a swept high. The sweep bar and this many following bars in the same trading day qualify. Enable D/W/M levels and sweep markers and keep at least one taken pool. Zero disables triangles and the reclaim alert.")
+bool checkLevels = input.bool(false, "Compare source prices", group = pairGroup, tooltip = "Compare each market's selected prices before rounding to the chart tick. This table helps distinguish source prices from mapped estimates.")
+bool sourcePx = input.bool(true, "Include original price in mapped labels", group = pairGroup, tooltip = "Hover for both prices.")
+color mappedUp = input.color(#20B7A3, "Source highs", group = pairGroup)
+color mappedDn = input.color(#F46781, "Source lows", group = pairGroup)
+const string NY = "America/New_York"
+
+// Match the entire standard symbol, including exchange and continuous rank.
+// Keep the chart identity stable inside the other symbol’s request.
+f_autoPeer(simple string id) =>
+    switch id
+        "CME_MINI:ES1!" => "AMEX:SPY"
+        "AMEX:SPY" => "CME_MINI:ES1!"
+        "CME_MINI:NQ1!" => "NASDAQ:QQQ"
+        "NASDAQ:QQQ" => "CME_MINI:NQ1!"
+        "CBOT_MINI:YM1!" => "AMEX:DIA"
+        "AMEX:DIA" => "CBOT_MINI:YM1!"
+        "CME_MINI:RTY1!" => "AMEX:IWM"
+        "AMEX:IWM" => "CME_MINI:RTY1!"
+        "CME_MINI:EMD1!" => "AMEX:MDY"
+        "AMEX:MDY" => "CME_MINI:EMD1!"
+        "CME_MINI:SMC1!" => "AMEX:IJR"
+        "AMEX:IJR" => "CME_MINI:SMC1!"
+        "CME_MINI:RS11!" => "AMEX:IWB"
+        "AMEX:IWB" => "CME_MINI:RS11!"
+        "COMEX:GC1!" => "AMEX:GLD"
+        "AMEX:GLD" => "COMEX:GC1!"
+        "COMEX:SI1!" => "AMEX:SLV"
+        "AMEX:SLV" => "COMEX:SI1!"
+        "COMEX:HG1!" => "AMEX:CPER"
+        "AMEX:CPER" => "COMEX:HG1!"
+        "NYMEX:PL1!" => "AMEX:PPLT"
+        "AMEX:PPLT" => "NYMEX:PL1!"
+        "NYMEX:PA1!" => "AMEX:PALL"
+        "AMEX:PALL" => "NYMEX:PA1!"
+        "NYMEX:CL1!" => "AMEX:USO"
+        "AMEX:USO" => "NYMEX:CL1!"
+        "NYMEX:BZ1!" => "AMEX:BNO"
+        "AMEX:BNO" => "NYMEX:BZ1!"
+        "NYMEX:NG1!" => "AMEX:UNG"
+        "AMEX:UNG" => "NYMEX:NG1!"
+        "NYMEX:RB1!" => "AMEX:UGA"
+        "AMEX:UGA" => "NYMEX:RB1!"
+        "CME_MINI:XAB1!" => "AMEX:XLB"
+        "AMEX:XLB" => "CME_MINI:XAB1!"
+        "CME_MINI:XAZ1!" => "AMEX:XLC"
+        "AMEX:XLC" => "CME_MINI:XAZ1!"
+        "CME_MINI:XAE1!" => "AMEX:XLE"
+        "AMEX:XLE" => "CME_MINI:XAE1!"
+        "CME_MINI:XAF1!" => "AMEX:XLF"
+        "AMEX:XLF" => "CME_MINI:XAF1!"
+        "CME_MINI:XAI1!" => "AMEX:XLI"
+        "AMEX:XLI" => "CME_MINI:XAI1!"
+        "CME_MINI:XAK1!" => "AMEX:XLK"
+        "AMEX:XLK" => "CME_MINI:XAK1!"
+        "CME_MINI:XAP1!" => "AMEX:XLP"
+        "AMEX:XLP" => "CME_MINI:XAP1!"
+        "CME_MINI:XAR1!" => "AMEX:XLRE"
+        "AMEX:XLRE" => "CME_MINI:XAR1!"
+        "CME_MINI:XAU1!" => "AMEX:XLU"
+        "AMEX:XLU" => "CME_MINI:XAU1!"
+        "CME_MINI:XAV1!" => "AMEX:XLV"
+        "AMEX:XLV" => "CME_MINI:XAV1!"
+        "CME_MINI:XAY1!" => "AMEX:XLY"
+        "AMEX:XLY" => "CME_MINI:XAY1!"
+        "ICEUS:DX1!" => "AMEX:UUP"
+        "AMEX:UUP" => "ICEUS:DX1!"
+        "CME:6E1!" => "AMEX:FXE"
+        "AMEX:FXE" => "CME:6E1!"
+        "CME:6J1!" => "AMEX:FXY"
+        "AMEX:FXY" => "CME:6J1!"
+        "CME:6B1!" => "AMEX:FXB"
+        "AMEX:FXB" => "CME:6B1!"
+        "CME:6A1!" => "AMEX:FXA"
+        "AMEX:FXA" => "CME:6A1!"
+        "CME:6C1!" => "AMEX:FXC"
+        "AMEX:FXC" => "CME:6C1!"
+        "CME:6S1!" => "AMEX:FXF"
+        "AMEX:FXF" => "CME:6S1!"
+        "CBOT:ZC1!" => "AMEX:CORN"
+        "AMEX:CORN" => "CBOT:ZC1!"
+        "CBOT:ZW1!" => "AMEX:WEAT"
+        "AMEX:WEAT" => "CBOT:ZW1!"
+        "CBOT:ZS1!" => "AMEX:SOYB"
+        "AMEX:SOYB" => "CBOT:ZS1!"
+        "ICEUS:SB1!" => "AMEX:CANE"
+        "AMEX:CANE" => "ICEUS:SB1!"
+        "CME:BTC1!" => "NASDAQ:IBIT"
+        "NASDAQ:IBIT" => "CME:BTC1!"
+        "CME:ETH1!" => "NASDAQ:ETHA"
+        "NASDAQ:ETHA" => "CME:ETH1!"
+        "CBOE:VX1!" => "CBOE:VIXY"
+        "CBOE:VIXY" => "CBOE:VX1!"
+        => ""
+
+f_short(simple string id) =>
+    string name = str.contains(id, ":") ? str.substring(id, str.pos(id, ":") + 1) : id
+    str.replace_all(name, "1!", "")
+
+f_fundType() =>
+    syminfo.type == "fund" or syminfo.type == "stock" or syminfo.type == "dr"
+
+// Require a venue and the whole ticker. Ignore derivative suffixes, e.g. BTCUSDT.P.
+// Resolve the pair from the immutable chart ID and inputs, even inside nested requests.
+const string BTC_MAIN = "CME:BTC1!"
+f_btcId(simple string symbolId) =>
+    str.contains(symbolId, ":") and not str.startswith(symbolId, ":") and (str.endswith(symbolId, ":BTCUSD") or str.endswith(symbolId, ":BTCUSDT"))
+
+f_btcFeed(simple string symbolId) =>
+    bool correctType = syminfo.type == "crypto" or syminfo.type == "spot" or syminfo.type == "forex" or syminfo.type == "cfd"
+    bool correctBase = syminfo.basecurrency == "" or syminfo.basecurrency == "BTC" or syminfo.basecurrency == "XBT"
+    bool correctQuote = syminfo.currency == (str.endswith(symbolId, ":BTCUSDT") ? "USDT" : "USD")
+    f_btcId(symbolId) and correctType and correctBase and correctQuote
+
+string mainId = ticker.standard(syminfo.main_tickerid)
+bool customOK = customETF != "" and not str.contains(customETF, "!") and str.endswith(customFuture, "1!") and str.contains(customFuture, ":") and str.contains(customETF, ":") and (not f_btcId(customETF) or customFuture == BTC_MAIN)
+string selectedPeer = customOK ? (mainId == customETF ? customFuture : mainId == customFuture ? customETF : "") : ""
+bool btcPickOK = btcComparison == "NASDAQ:IBIT" or f_btcId(btcComparison)
+string automatic = f_btcId(mainId) ? BTC_MAIN : mainId == BTC_MAIN ? (btcPickOK ? btcComparison : "") : f_autoPeer(mainId)
+string otherId = customPair ? selectedPeer : automatic
+bool bitcoinPair = (mainId == BTC_MAIN and f_btcId(otherId)) or (otherId == BTC_MAIN and f_btcId(mainId))
+bool onFuture = syminfo.type == "futures" and str.endswith(mainId, "1!")
+// onFund denotes the denominator of the ratio, i.e. the ETF or the exact broker feed.
+bool onFund = bitcoinPair ? mainId != BTC_MAIN : f_fundType() and syminfo.currency == "USD" and not str.contains(mainId, "!")
+bool forPair = otherId != "" and (onFuture or (onFund and (not bitcoinPair or f_btcFeed(mainId))))
+string fundKey = onFund ? mainId : otherId
+string futureKey = onFuture ? mainId : otherId
+string fundId = onFund or not forPair ? syminfo.tickerid : bitcoinPair ? fundKey : ticker.modify(fundKey, session = session.regular)
+string futureId = onFuture or not forPair ? syminfo.tickerid : ticker.modify(futureKey, backadjustment = useAdjusted ? backadjustment.on : backadjustment.off)
+string peerId = onFund ? futureId : fundId
+string futureName = bitcoinPair ? "BTC1!" : f_short(futureKey)
+string fundName = bitcoinPair ? fundKey : f_short(fundKey)
+string peerName = onFund ? futureName : fundName
+// Last full overlapping 15m close. Skip the partial 14:15–14:20 grain bar.
+int lastMatchMinute = switch futureKey
+    "CBOT:ZC1!" => 855
+    "CBOT:ZW1!" => 855
+    "CBOT:ZS1!" => 855
+    "ICEUS:SB1!" => 780
+    => 960
+bool nativeOn = view != "Other market only"
+bool compareOn = view != "Chart only"
+
+grpLabels = "Labels"
+showLab = input.bool(true, "Show level labels", group = grpLabels)
+floatingLabelOffset = input.int(1, "Offset (bars)", minval = -20, maxval = 50, group = grpLabels)
+showPriceInLabel = input.bool(true, "Show chart price in labels", group = grpLabels)
+labelTextSize = input.string("Small", "Text size", options = ["Tiny", "Small", "Normal", "Large"], group = grpLabels)
+grpSt = "Style"
+cUp     = input.color(#089981, "Above price", group = grpSt)
+cDn     = input.color(#F23645, "Below price", group = grpSt)
+showHtf = input.bool(true, "Daily, weekly and monthly pools", group = grpSt)
+nextOn  = input.bool(true, "Highlight NEXT and THEN", group = grpSt, tooltip = "Below 4 hours, a break of just one side of the previous 4-hour range highlights that side's nearest pool as NEXT. THEN marks farther pools. Breaking both sides clears the emphasis. Each market is evaluated separately.")
+gapOn   = input.bool(true, "Tag pools beside open gaps", group = grpSt, tooltip = "Adds + GAP and shades the unfilled area beside qualifying pools. The separate gold gap-fill lines have their own settings.")
+const string fillGroup = "Session gaps"
+string fillMode = input.string("Both markets", "Gap fill levels", options = ["Both markets", "Chart only", "Off"], group = fillGroup, tooltip = "A touch of the previous close by its own market fills the gap.")
+float minGapAtr = input.float(0.10, "Minimum opening gap (daily ATRs)", minval = 0, step = 0.05, group = fillGroup, tooltip = "Fraction of daily ATR at the open. Zero includes all gaps.")
+bool showGapPivot = input.bool(true, "Show gap low and high on this chart", group = fillGroup, tooltip = "After a gap up, a later 15-minute close above the high of the bar that set the session low confirms Gap low. A lower low resets it. Gap downs work in reverse. A fill or a new session clears it. Uses the minimum opening gap independently of the gold lines.")
+int filledCount = input.int(2, "Filled gaps to keep on this chart", minval = 0, maxval = 6, group = fillGroup, tooltip = "Zero shows open gaps only.")
+color fillInk = input.color(#E9B962, "Gap fill color", group = fillGroup)
+grpQ = "Advanced"
+nShow   = input.int(3, "Pools per side", minval = 1, maxval = 5, group = grpQ, tooltip = "If the displayed group has no weekly or monthly level, the nearest available one beyond it can also appear.")
+tookN   = input.int(3, "Taken pools kept per side", minval = 0, maxval = 12, group = grpQ, tooltip = "Limits faded traces and paired sweep markers. Zero also disables reclaim triangles and the reclaim alert.")
+poolK   = input.float(0.10, "Pool spacing (daily ATRs)", minval = 0.0, maxval = 1.0, step = 0.025, group = grpQ, tooltip = "Groups nearby swings using a fraction of the prior 14-day average true range. When levels merge, the higher timeframe takes priority.")
+reachK  = input.float(4.0, "Swing pool distance (daily ATRs)", minval = 0.5, maxval = 20.0, step = 0.5, group = grpQ)
+stackN  = input.int(5, "Consecutive bars for a stack or leg", minval = 3, maxval = 12, group = grpQ, tooltip = "Counts consecutive higher lows or lower highs. The hourly calculation groups these swings. The daily calculation can retain just the start of a leg.")
+legOn   = input.bool(true, "Use the start of each daily leg", group = grpQ)
+
+f_tick() =>
+    float t = math.pow(10, math.floor(math.log10(math.max(math.abs(close), syminfo.mintick)))) / 1000
+    na(t) or t >= syminfo.mintick ? syminfo.mintick : t
+f_px(float p) =>
+    float t = f_tick()
+    t < syminfo.mintick ? str.tostring(math.round(p / t) * t, "0.##########") : str.tostring(p, format.mintick)
+getSize(sizeStr) =>
+    switch sizeStr
+        "Tiny"   => size.tiny
+        "Small"  => size.small
+        "Normal" => size.normal
+        "Large"  => size.large
+        => size.small
+
+// Standard time-based charts through 1D. Above 60 minutes the hourly
+// request reads the last available hourly bar inside the chart bar.
+onL = chart.is_standard and timeframe.in_seconds() <= timeframe.in_seconds("1D")
+bool lLtf = timeframe.in_seconds() > 3600
+
+bool mapOn = compareOn and forPair and onL
+
+// 2. Build reference levels from completed source bars.
+// ---------- the 60m engine: untaken swing points each side of the last completed 60m close
+// Returns the LQN nearest untaken swing lows under the last close (nearest first) and swing highs over it, each as a
+// price and a code (the bar's time + 1 for a daily swing point + 2 x the number of the stack it belongs to, 0 for none)
+LQN = 12
+LQK = 2
+LQCAP = 60
+f_liq(bool on) =>
+    var array<float> loP = array.new_float()
+    var array<int>   loT = array.new_int()
+    var array<int>   loM = array.new_int()
+    var array<float> hiP = array.new_float()
+    var array<int>   hiT = array.new_int()
+    var array<int>   hiM = array.new_int()
+    // the run of higher lows (lower highs) in progress, the number of its stack once it is one, and the last number used
+    var array<float> rLo = array.new_float()
+    var array<int>   rLoT = array.new_int()
+    var int   rLoId = 0
+    var array<float> rHi = array.new_float()
+    var array<int>   rHiT = array.new_int()
+    var int   rHiId = 0
+    var int   ridN = 0
+    var int   lastPT = na
+    // the day in progress, the last completed day and the one before it: high, low and the times of each
+    var int   dKey = na
+    var bool dayHasOpen = false
+    var float dH = na
+    var float dL = na
+    var int   dHT = na
+    var int   dLT = na
+    var float d1H = na
+    var float d1L = na
+    var int   d1HT = na
+    var int   d1LT = na
+    var float d2H = na
+    var float d2L = na
+    // untaken daily lows and highs, oldest first (a day's low that no later 60m bar has traded under), with the time
+    // of the bar that made each; open overnight gaps: the close before the gap and the lowest low (highest high) since
+    var array<float> sLo = array.new_float()
+    var array<int>   sLoT = array.new_int()
+    var array<float> sHi = array.new_float()
+    var array<int>   sHiT = array.new_int()
+    var array<float> guC = array.new_float()
+    var array<float> guM = array.new_float()
+    var array<float> gdC = array.new_float()
+    var array<float> gdM = array.new_float()
+    var int   finKey = na
+    var float lastC = na
+    var array<float> oLp = array.new_float(LQN, na)
+    var array<int>   oLc = array.new_int(LQN, na)
+    var array<float> oHp = array.new_float(LQN, na)
+    var array<int>   oHc = array.new_int(LQN, na)
+    float pH = high[1]
+    float pL = low[1]
+    float pC = close[1]
+    int   pT = time[1]
+    int pD = time_tradingday[1]
+    float l2 = low[2]
+    float l3 = low[3]
+    float l4 = low[4]
+    float l5 = low[5]
+    float h2 = high[2]
+    float h3 = high[3]
+    float h4 = high[4]
+    float h5 = high[5]
+    int   t3 = time[3]
+    bool live = on and not na(pH) and not na(pL) and not na(pC) and not na(pT)
+    if live and (na(lastPT) or pT > lastPT)
+        lastPT := pT
+        // ---- 1. a wick through a swing point takes it
+        int v = loP.size() - 1
+        while v >= 0
+            if pL < loP.get(v)
+                loP.remove(v)
+                loT.remove(v)
+                loM.remove(v)
+            v -= 1
+        v := hiP.size() - 1
+        while v >= 0
+            if pH > hiP.get(v)
+                hiP.remove(v)
+                hiT.remove(v)
+                hiM.remove(v)
+            v -= 1
+        // ---- 2. the same for the daily lows and highs, and a bar that reaches the close before a gap fills it
+        while sLo.size() > 0 and sLo.last() > pL
+            sLo.pop()
+            sLoT.pop()
+        while sHi.size() > 0 and sHi.last() < pH
+            sHi.pop()
+            sHiT.pop()
+        int gv = guC.size() - 1
+        while gv >= 0
+            float gm = math.min(guM.get(gv), pL)
+            if gm <= guC.get(gv)
+                guC.remove(gv)
+                guM.remove(gv)
+            else
+                guM.set(gv, gm)
+            gv -= 1
+        gv := gdC.size() - 1
+        while gv >= 0
+            float gm = math.max(gdM.get(gv), pH)
+            if gm >= gdC.get(gv)
+                gdC.remove(gv)
+                gdM.remove(gv)
+            else
+                gdM.set(gv, gm)
+            gv -= 1
+        // ---- 3. a new swing point: the bar three back against the two bars on each side of it
+        if not na(l5) and l3 <= pL and l3 <= l2 and l3 < l4 and l3 < l5
+            loP.push(l3)
+            loT.push(t3)
+            loM.push(0)
+        if not na(h5) and h3 >= pH and h3 >= h2 and h3 > h4 and h3 > h5
+            hiP.push(h3)
+            hiT.push(t3)
+            hiM.push(0)
+        // ---- 3b. stacks: a run of higher lows (lower highs). At stackN bars every low of the run goes in; after that each
+        // new one as it comes. All of them are untaken by construction: no bar since has traded under any
+        for sideIndex = 0 to 1
+            bool lower = sideIndex == 0
+            array<float> runP = lower ? rLo : rHi
+            array<int> runT = lower ? rLoT : rHiT
+            array<float> points = lower ? loP : hiP
+            array<int> stamps = lower ? loT : hiT
+            array<int> tags = lower ? loM : hiM
+            int runId = lower ? rLoId : rHiId
+            float value = lower ? pL : pH
+            if runP.size() == 0 or (lower ? value <= runP.last() : value >= runP.last())
+                runP.clear()
+                runT.clear()
+                runId := 0
+            runP.push(value)
+            runT.push(pT)
+            if runP.size() >= stackN
+                int j0 = runP.size() - 1
+                if runId == 0
+                    ridN := ridN % 499 + 1
+                    runId := ridN
+                    j0 := 0
+                for j = j0 to runP.size() - 1
+                    int ix = points.indexof(runP.get(j))
+                    if ix >= 0
+                        tags.set(ix, tags.get(ix) % 2 + 2 * runId)
+                    else
+                        points.push(runP.get(j))
+                        stamps.push(runT.get(j))
+                        tags.push(2 * runId)
+            if lower
+                rLoId := runId
+            else
+                rHiId := runId
+        // ---- 5. days: when a day completes, the day before it is a daily swing point if it stands clear of both
+        // neighbours. Its swing point is flagged, or added when the 60m rule missed it
+        if na(dKey) or pD != dKey
+            if not na(dKey)
+                if not na(d2L) and not na(d1L) and d1L < d2L and d1L < dL and pL >= d1L
+                    int ix = loP.indexof(d1L)
+                    if ix >= 0
+                        loM.set(ix, loM.get(ix) - loM.get(ix) % 2 + 1)
+                    else
+                        loP.push(d1L)
+                        loT.push(d1LT)
+                        loM.push(1)
+                if not na(d2H) and not na(d1H) and d1H > d2H and d1H > dH and pH <= d1H
+                    int ix = hiP.indexof(d1H)
+                    if ix >= 0
+                        hiM.set(ix, hiM.get(ix) - hiM.get(ix) % 2 + 1)
+                    else
+                        hiP.push(d1H)
+                        hiT.push(d1HT)
+                        hiM.push(1)
+                d2H := d1H
+                d2L := d1L
+                d1H := dayHasOpen ? dH : na
+                d1L := dayHasOpen ? dL : na
+                d1HT := dHT
+                d1LT := dLT
+            // The first loaded hour may be in the middle of a session.
+            dayHasOpen := not na(dKey)
+            dKey := pD
+            dH := pH
+            dL := pL
+            dHT := pT
+            dLT := pT
+        else
+            if pH > dH
+                dH := pH
+                dHT := pT
+            if pL < dL
+                dL := pL
+                dLT := pT
+        // Recognize the finished session from the preceding hour alone.
+        // A feed missing the final hour may omit this daily reference.
+        if session.islastbar[1] and (na(finKey) or finKey != pD)
+            finKey := pD
+            if dayHasOpen and (sLo.size() == 0 or sLo.last() < dL)
+                sLo.push(dL)
+                sLoT.push(dLT)
+            if dayHasOpen and (sHi.size() == 0 or sHi.last() > dH)
+                sHi.push(dH)
+                sHiT.push(dHT)
+            if dayHasOpen and not na(lastC)
+                if dL > lastC
+                    guC.push(lastC)
+                    guM.push(dL)
+                if dH < lastC
+                    gdC.push(lastC)
+                    gdM.push(dH)
+            lastC := pC
+            if sLo.size() > 40
+                sLo.shift()
+                sLoT.shift()
+            if sHi.size() > 40
+                sHi.shift()
+                sHiT.shift()
+            if guC.size() > 8
+                guC.shift()
+                guM.shift()
+            if gdC.size() > 8
+                gdC.shift()
+                gdM.shift()
+        // ---- 6. keep the nearest: past the cap the farthest swing point and the farthest gap go
+        while loP.size() > LQCAP
+            int ix = loP.indexof(loP.min())
+            loP.remove(ix)
+            loT.remove(ix)
+            loM.remove(ix)
+        while hiP.size() > LQCAP
+            int ix = hiP.indexof(hiP.max())
+            hiP.remove(ix)
+            hiT.remove(ix)
+            hiM.remove(ix)
+        // ---- 7. out
+        oLp.fill(na)
+        oLc.fill(na)
+        oHp.fill(na)
+        oHc.fill(na)
+        if loP.size() > 0
+            array<int> od = loP.sort_indices(order.descending)
+            int n = 0
+            for i in od
+                if n < LQN and loP.get(i) <= pC
+                    oLp.set(n, loP.get(i))
+                    oLc.set(n, loT.get(i) + loM.get(i))
+                    n += 1
+        if hiP.size() > 0
+            array<int> od = hiP.sort_indices(order.ascending)
+            int n = 0
+            for i in od
+                if n < LQN and hiP.get(i) >= pC
+                    oHp.set(n, hiP.get(i))
+                    oHc.set(n, hiT.get(i) + hiM.get(i))
+                    n += 1
+    // The hour request returns one string. A prefix preserves empty columns.
+    // Values stay in source prices. Timestamp codes retain their low digits.
+    array.from("x" + oLp.join(","), "x" + oLc.join(","), "x" + oHp.join(","), "x" + oHc.join(","), "x" + sLo.join(","), "x" + sLoT.join(","), "x" + sHi.join(","), "x" + sHiT.join(","), "x" + guC.join(","), "x" + guM.join(","), "x" + gdC.join(","), "x" + gdM.join(",")).join("|")
+
+// Decode only a changed hourly snapshot. Keep collections local to the chain.
+f_floats(array<float> dst, string data) =>
+    dst.clear()
+    if str.length(data) > 1
+        for item in str.split(str.substring(data, 1), ",")
+            dst.push(str.tonumber(item))
+    0
+
+f_ints(array<int> dst, string data) =>
+    dst.clear()
+    if str.length(data) > 1
+        for item in str.split(str.substring(data, 1), ",")
+            dst.push(int(str.tonumber(item)))
+    0
+
+// one side's untaken points (nearest first) into groups, built from the far end toward price. A point joins the group
+// when it is within tol of the last one that joined (so lows that step up a little each time chain together) and the
+// group stays within LQSPAN x tol in all, or when it belongs to the same stack as the last one
+LQSPAN = 3.0
+f_lqSide(array<float> P, array<int> C, int side, float tol, float lqLo, float lqHi, array<float> ucP, array<float> ucQ, array<int> ucN, array<int> ucM, array<int> ucT, array<int> ucS) =>
+    int i = P.size() - 1
+    float anchor = na
+    float near = na
+    int rid = 0
+    int n = 0
+    int m = 0
+    int t = 0
+    while i >= 0
+        float x = P.get(i)
+        // A level survives an exact touch. Only a strict wick through it retires it.
+        if not na(x) and (side < 0 ? lqLo >= x : lqHi <= x)
+            int code = C.get(i)
+            int stack = int(math.floor((code % 1000) / 2))
+            bool joins = n > 0 and ((stack > 0 and stack == rid) or (math.abs(x - near) <= tol and math.abs(x - anchor) <= LQSPAN * tol))
+            if not joins
+                if n > 0
+                    ucP.push(anchor)
+                    ucQ.push(near)
+                    ucN.push(n)
+                    ucM.push(m)
+                    ucT.push(t)
+                    ucS.push(side)
+                anchor := x
+                t := code - code % 1000
+                m := 0
+                n := 0
+            near := x
+            n += 1
+            m := math.max(m, code % 2)
+            rid := stack
+        i -= 1
+    if n > 0
+        ucP.push(anchor)
+        ucQ.push(near)
+        ucN.push(n)
+        ucM.push(m)
+        ucT.push(t)
+        ucS.push(side)
+    0
+
+// daily legs: a run of stackN or more completed daily bars each with a higher low than the one before (lower highs
+// the same way down) is one leg. Its start is the one pool of the leg; untaken points inside it are steps, not targets.
+// s: the last completed day's low (d = 1) or high (d = -1). Returns the leg in progress and the two latest finished
+// legs whose start no completed day has traded through: start, last step, start time
+f_run(float s, int d) =>
+    var array<float> B = array.new_float()
+    var array<float> T = array.new_float()
+    var array<int>   X = array.new_int()
+    var float cb = na
+    var float ct = na
+    var int   cx = na
+    var int   cn = 0
+    if not na(s)
+        if not na(cb) and (s - ct) * d > 0
+            ct := s
+            cn += 1
+        else
+            if cn >= stackN
+                B.push(cb)
+                T.push(ct)
+                X.push(cx)
+            cb := s
+            ct := s
+            cx := time[1]
+            cn := 1
+        int i = B.size() - 1
+        while i >= 0
+            if (s - B.get(i)) * d < 0
+                B.remove(i)
+                T.remove(i)
+                X.remove(i)
+            i -= 1
+        if B.size() > 2
+            B.shift()
+            T.shift()
+            X.shift()
+    int n = B.size()
+    bool on = cn >= stackN
+    [on ? cb : na, ct, cx, n > 0 ? B.get(n - 1) : na, n > 0 ? T.get(n - 1) : na, n > 0 ? X.get(n - 1) : na, n > 1 ? B.get(n - 2) : na, n > 1 ? T.get(n - 2) : na, n > 1 ? X.get(n - 2) : na]
+// the legs each way, plus the daily ATR (completed days only, so nothing here changes inside a day)
+f_leg() =>
+    [a0, a1, a2, a3, a4, a5, a6, a7, a8] = f_run(low[1], 1)
+    [b0, b1, b2, b3, b4, b5, b6, b7, b8] = f_run(high[1], -1)
+    [a0, a1, a2, a3, a4, a5, a6, a7, a8, b0, b1, b2, b3, b4, b5, b6, b7, b8, ta.atr(14)[1]]
+
+// the chart bar a line starts on: the newest bar that made price p at or after time t0 (1,500 chart bars back at
+// most), else the chart bar that holds t0
+max_bars_back(open, 12)
+max_bars_back(low, 1500)
+max_bars_back(high, 1500)
+max_bars_back(time, 1500)
+max_bars_back(time_close, 1500)
+f_org(float p, int t0, bool isLow) =>
+    int r = t0
+    if syminfo.tickerid == syminfo.main_tickerid and not na(p) and not na(t0)
+        int k = 0
+        bool go = true
+        int lim = math.min(bar_index, 1500)
+        while go and k <= lim
+            if (isLow ? low[k] : high[k]) == p and time_close[k] > t0
+                r := time[k]
+                go := false
+            else if time[k] <= t0
+                r := time[k]
+                go := false
+            k += 1
+    r
+
+// ---------- weekly and monthly pools: the untaken highs and lows of each timeframe
+// Keep the previous high and low and up to three more extreme levels on
+// either side, separated by 0.1 of the prior period ATR. All bars are closed.
+HTLOOK = 60
+f_htf() =>
+    float a = nz(ta.atr(14)[1])
+    float h1 = high[1]
+    float l1 = low[1]
+    array<float> lo = array.new_float(3, na)
+    array<float> hi = array.new_float(3, na)
+    array<int> lt = array.new_int(3, na)
+    array<int> ht = array.new_int(3, na)
+    float m = l1
+    float x = h1
+    int nl = 0
+    int nh = 0
+    for k = 2 to HTLOOK
+        float lk = low[k]
+        float hk = high[k]
+        if not na(lk)
+            if nl < 3 and lk < m - 0.1 * a
+                lo.set(nl, lk)
+                lt.set(nl, time[k])
+                nl += 1
+            m := math.min(m, lk)
+            if nh < 3 and hk > x + 0.1 * a
+                hi.set(nh, hk)
+                ht.set(nh, time[k])
+                nh += 1
+            x := math.max(x, hk)
+    [h1, l1, time[1], lo.get(0), lo.get(1), lo.get(2), hi.get(0), hi.get(1), hi.get(2), lt.get(0), lt.get(1), lt.get(2), ht.get(0), ht.get(1), ht.get(2)]
+// Record strict breaks of the actual source price before proximity grouping.
+// A sweep is retained on the source clock, including while the ETF has no bars.
+f_record(string prev, float lo, float hi) =>
+    string result = prev
+    if not na(lo) or not na(hi)
+        string sides = na(lo) ? "" : "low " + str.tostring(lo, "0.00########")
+        if not na(hi)
+            sides += (na(lo) ? "" : " / ") + "high " + str.tostring(hi, "0.00########")
+        result := str.tostring(time, "#") + "|" + sides
+    result
+
+// The most distant crossed price per side on the latest source bar.
+f_breaks(array<float> lows, array<float> highs, float wasLo, float wasHi, float barLo, float barHi) =>
+    var string prev = "_"
+    float hitLo = na
+    float hitHi = na
+    for v in lows
+        if not na(v) and barLo < v and (na(wasLo) or v <= wasLo)
+            hitLo := na(hitLo) ? v : math.min(hitLo, v)
+    for v in highs
+        if not na(v) and barHi > v and (na(wasHi) or v >= wasHi)
+            hitHi := na(hitHi) ? v : math.max(hitHi, v)
+    prev := f_record(prev, hitLo, hitHi)
+    prev
+
+// Completed W/M snapshots plus source wicks only through the replay cursor.
+f_rung(string tf, bool on, float h1, float l1, int t1, float a0, float a1, float a2, float b0, float b1, float b2, int p0, int p1, int p2, int q0, int q1, int q2, float barLo, float barHi, bool indexReplay, float priorLo, float priorHi) =>
+    var float ch = na
+    var float cl = na
+    // A back-adjusted continuous contract can have a different W/M
+    // wick in a nested feed. Use complete observed futures periods when
+    // available. Never substitute a partial initial week or month.
+    var array<int> completed = array.new_int()
+    var array<float> periodLows = array.new_float()
+    var array<float> periodHighs = array.new_float()
+    var bool sawStart = false
+    bool useBars = on and not indexReplay and syminfo.type == "futures" and timeframe.isintraday
+    bool reset = timeframe.change(tf) or na(ch)
+    if reset and useBars and not na(ch)
+        if sawStart and not na(t1)
+            completed.unshift(t1)
+            periodLows.unshift(cl)
+            periodHighs.unshift(ch)
+            if completed.size() > HTLOOK
+                completed.pop()
+                periodLows.pop()
+                periodHighs.pop()
+        sawStart := true
+    float wasLo = reset ? na : cl
+    float wasHi = reset ? na : ch
+    var int seenDay = na
+    bool firstVerified = indexReplay and (na(seenDay) or seenDay != time_tradingday)
+    seenDay := time_tradingday
+    if indexReplay and (reset or firstVerified)
+        // Completed trading days include the outgoing quarter and overnight trading.
+        wasLo := priorLo
+        wasHi := priorHi
+        ch := math.max(nz(priorHi, barHi), barHi)
+        cl := math.min(nz(priorLo, barLo), barLo)
+    else if reset
+        ch := barHi
+        cl := barLo
+    else
+        ch := math.max(ch, barHi)
+        cl := math.min(cl, barLo)
+    float hh = ch
+    float ll = cl
+    // All higher-timeframe inputs come from completed bars. An observed
+    // futures period can replace a wick only at reset. Also refresh when
+    // the source delivers its first snapshot or advances asynchronously.
+    bool refresh = reset or firstVerified or nz(t1, 0) != nz(t1[1], 0)
+    var array<float> sl = array.new_float()
+    var array<float> sh = array.new_float()
+    if refresh
+        sl := array.from(l1, a0, a1, a2)
+        sh := array.from(h1, b0, b1, b2)
+        if useBars and completed.size() > 0
+            array<int> lowOrigins = array.from(t1, p0, p1, p2)
+            array<int> highOrigins = array.from(t1, q0, q1, q2)
+            for i = 0 to 3
+                int li = na(lowOrigins.get(i)) ? -1 : completed.indexof(lowOrigins.get(i))
+                int hi = na(highOrigins.get(i)) ? -1 : completed.indexof(highOrigins.get(i))
+                if li >= 0
+                    sl.set(i, periodLows.get(li))
+                if hi >= 0
+                    sh.set(i, periodHighs.get(hi))
+    // Ignore apparent first breaks in a week or month that was already
+    // underway at the start of the source history. Keep the active rows.
+    var bool havePeriodOpen = time == time(tf)
+    if reset and not na(time[1])
+        havePeriodOpen := true
+    var string eventRow = "_"
+    var array<float> kdP = array.new_float()
+    var array<int>   kdT = array.new_int()
+    var array<float> kuP = array.new_float()
+    var array<int>   kuT = array.new_int()
+    // A strict break must extend this period's range. Only a changed
+    // snapshot or a new extreme can retire an active level.
+    if refresh or ll < wasLo or hh > wasHi
+        if on and (indexReplay or (havePeriodOpen and not na(time[1])))
+            eventRow := f_breaks(sl, sh, wasLo, wasHi, barLo, barHi)
+        if on and not na(l1)
+            if refresh or ll < wasLo
+                array<float> dP = array.new_float()
+                array<int> oD = array.new_int()
+                for [i, v] in sl
+                    if not na(v) and v <= ll
+                        int ix = kdP.indexof(v)
+                        int origin = i == 0 ? t1 : i == 1 ? p0 : i == 2 ? p1 : p2
+                        dP.push(v)
+                        oD.push(ix >= 0 ? kdT.get(ix) : f_org(v, origin, true))
+                        if dP.size() == 3
+                            break
+                kdP := dP
+                kdT := oD
+            if refresh or hh > wasHi
+                array<float> uP = array.new_float()
+                array<int> oU = array.new_int()
+                for [i, v] in sh
+                    if not na(v) and v >= hh
+                        int ix = kuP.indexof(v)
+                        int origin = i == 0 ? t1 : i == 1 ? q0 : i == 2 ? q1 : q2
+                        uP.push(v)
+                        oU.push(ix >= 0 ? kuT.get(ix) : f_org(v, origin, false))
+                        if uP.size() == 3
+                            break
+                kuP := uP
+                kuT := oU
+        else
+            kdP.clear()
+            kdT.clear()
+            kuP.clear()
+            kuT.clear()
+    [kdP, kdT, kuP, kuT, eventRow]
+
+// ---------- daily pools: the 60m engine's untaken daily lows (highs), nearest first, DRN at most, less any the bars
+// since its last read have traded through. Each with the chart bar its line starts on, found once
+DRN = 5
+f_drung(array<float> P, array<int> T, bool isLow, float lqLo, float lqHi, bool refresh) =>
+    var array<float> kp = array.new_float()
+    var array<int>   kt = array.new_int()
+    if refresh and showHtf and onL and not na(P)
+        array<float> rp = array.new_float()
+        array<int>   ro = array.new_int()
+        int i = P.size() - 1
+        while i >= 0 and rp.size() < DRN
+            float v = P.get(i)
+            if isLow ? v <= lqLo : v >= lqHi
+                int ix = kp.indexof(v)
+                rp.push(v)
+                ro.push(ix >= 0 ? kt.get(ix) : f_org(v, T.get(i), isLow))
+            i -= 1
+        kp := rp
+        kt := ro
+    [kp, kt]
+
+// the far edge of the open gap a pool at price p sits on (na when none): a gap up for a low (side -1), whose near
+// edge is the lowest low since the gap; a gap down for a high
+GAPK = 0.1
+f_gapAt(float p, int side, float dA, float lqLo, float lqHi, array<float> gUc, array<float> gUm, array<float> gDc, array<float> gDm) =>
+    float r = na
+    float tol = 0.02 * dA
+    if not na(gUc) and not na(gDc)
+        if side < 0
+            if gUc.size() > 0
+                for [i, c] in gUc
+                    float nr = math.min(gUm.get(i), nz(lqLo, gUm.get(i)))
+                    if na(r) and math.abs(nr - p) <= tol and nr - c >= GAPK * dA
+                        r := c
+        else
+            if gDc.size() > 0
+                for [i, c] in gDc
+                    float nr = math.max(gDm.get(i), nz(lqHi, gDm.get(i)))
+                    if na(r) and math.abs(nr - p) <= tol and c - nr >= GAPK * dA
+                        r := c
+    r
+
+// Tag an event once, while the source still knows its pre-wick gap.
+// The prior extreme may be na at the start of an hour. In that case
+// f_gapAt uses the last completed hour. No extra ranking filter applies.
+f_tagBreak(string row, float atrDay, float priorLo, float priorHi, array<float> upClose, array<float> upEdge, array<float> dnClose, array<float> dnEdge) =>
+    var string tagged = "_"
+    var string seen = "_"
+    if row != "_" and row != seen
+        seen := row
+        tagged := row
+        if gapOn or sweepMode == "Gap only"
+            array<string> parts = str.split(row, "|")
+            if parts.size() == 2
+                for leg in str.split(parts.get(1), " / ")
+                    array<string> fields = str.split(leg, " ")
+                    int dir = fields.first() == "low" ? -1 : 1
+                    float value = str.tonumber(fields.last())
+                    float edge = f_gapAt(value, dir, atrDay, priorLo, priorHi, upClose, upEdge, dnClose, dnEdge)
+                    tagged += "|" + (na(edge) ? "_" : str.tostring(edge, "0.00########"))
+    tagged
+
+f_hdDrop(int i, array<float> hdP, array<int> hdN, array<int> hdT, array<int> hdS) =>
+    hdP.remove(i)
+    hdN.remove(i)
+    hdT.remove(i)
+    hdS.remove(i)
+    0
+
+// Use the immutable host and its exact preset. Nested requests must not
+// derive their root from the dated contract currently being evaluated.
+string indexMain = switch mainId
+    "AMEX:SPY" => "CME_MINI:ES1!"
+    "NASDAQ:QQQ" => "CME_MINI:NQ1!"
+    "AMEX:IWM" => "CME_MINI:RTY1!"
+    "AMEX:DIA" => "CBOT_MINI:YM1!"
+    => ""
+bool indexPair = indexMain != "" and otherId == indexMain
+string indexStem = str.replace_all(indexMain, "1!", "")
+string indexRoot = f_short(indexMain)
+float indexTick = indexRoot == "RTY" ? 0.10 : indexRoot == "YM" ? 1.0 : 0.25
+string indexRaw = indexMain != "" ? ticker.modify(indexMain, settlement_as_close = settlement_as_close.off, backadjustment = backadjustment.off) : ""
+string indexAdj = indexMain != "" ? ticker.modify(indexMain, settlement_as_close = settlement_as_close.off, backadjustment = backadjustment.on) : ""
+
+// 3. Rank pools and track gaps independently on each market.
+// Separate call sites have separate histories, remembered pools and daily legs.
+// Every inner request inherits its enclosing symbol and session.
+f_chain(bool remote, bool eventsOnly, bool indexReplay = false, float shift = 0.0, float priorML = na, float priorMH = na, float priorWL = na, float priorWH = na, bool showBook = true, int seedBack = 0) =>
+    string bookId = indexReplay ? indexAdj : syminfo.tickerid
+    float barLo = low + shift
+    float barHi = high + shift
+    // Include every staged five-minute wick in the first verified range.
+    // Subsequent five-minute events use their own source bars.
+    if indexReplay and seedBack > 0
+        for k = 1 to seedBack
+            barLo := math.min(barLo, low[k] + shift)
+            barHi := math.max(barHi, high[k] + shift)
+    float barClose = close + shift
+    // f_liq reads prices and the session-end flag from closed hours.
+    string rawHour = request.security(bookId, onL ? "60" : timeframe.period, f_liq(onL), lookahead = onL and lLtf ? barmerge.lookahead_off : barmerge.lookahead_on, calc_bars_count = indexReplay ? 19000 : syminfo.type == "futures" ? 4400 : 1800)
+    var array<float> qLp = array.new_float()
+    var array<int> qLc = array.new_int()
+    var array<float> qHp = array.new_float()
+    var array<int> qHc = array.new_int()
+    var array<float> eLo = array.new_float()
+    var array<int> eLoT = array.new_int()
+    var array<float> eHi = array.new_float()
+    var array<int> eHiT = array.new_int()
+    var array<float> gUc = array.new_float()
+    var array<float> gUm = array.new_float()
+    var array<float> gDc = array.new_float()
+    var array<float> gDm = array.new_float()
+    var string loadedHour = ""
+    bool changedHour = not na(rawHour) and rawHour != loadedHour
+    if changedHour
+        array<string> cols = str.split(rawHour, "|")
+        if cols.size() == 12
+            loadedHour := rawHour
+            f_floats(qLp, cols.get(0))
+            f_ints(qLc, cols.get(1))
+            f_floats(qHp, cols.get(2))
+            f_ints(qHc, cols.get(3))
+            f_floats(eLo, cols.get(4))
+            f_ints(eLoT, cols.get(5))
+            f_floats(eHi, cols.get(6))
+            f_ints(eHiT, cols.get(7))
+            f_floats(gUc, cols.get(8))
+            f_floats(gUm, cols.get(9))
+            f_floats(gDc, cols.get(10))
+            f_floats(gDm, cols.get(11))
+
+    // the low and high traded since the last completed 60m bar the engine has read, so a swing point taken inside the
+    // 60m bar in progress stops counting at once on a finer chart
+    var float lqLo = na
+    var float lqHi = na
+    bool newHour = lLtf or timeframe.in_seconds() == 3600 or na(lqLo) or timeframe.change("60")
+    float oldLo = newHour ? na : lqLo
+    float oldHi = newHour ? na : lqHi
+    if newHour
+        lqLo := barLo
+        lqHi := barHi
+    else
+        lqLo := math.min(lqLo, barLo)
+        lqHi := math.max(lqHi, barHi)
+
+    // ---------- pools
+    // the groups the untaken swing points form on this bar: far end (where the line is drawn), near end, members,
+    // 1 when one is a daily swing point, time of the far end's bar, side (-1 under price, 1 over it)
+    var array<float> ucP = array.new_float()
+    var array<float> ucQ = array.new_float()
+    var array<int>   ucN = array.new_int()
+    var array<int>   ucM = array.new_int()
+    var array<int>   ucT = array.new_int()
+    var array<int>   ucS = array.new_int()
+    // pools remembered from bar to bar, so a line does not depend on which swing points the 60m read happens to return:
+    // far end (the line), members, chart bar it starts on, side. One stays until price trades through its far end
+    HD_CAP = 16
+    var array<float> hdP = array.new_float()
+    var array<int>   hdN = array.new_int()
+    var array<int>   hdT = array.new_int()
+    var array<int>   hdS = array.new_int()
+
+    [ja0, ja1, ja2, ja3, ja4, ja5, ja6, ja7, ja8, jb0, jb1, jb2, jb3, jb4, jb5, jb6, jb7, jb8, dA] = request.security(bookId, onL ? "1D" : timeframe.period, f_leg(), lookahead = barmerge.lookahead_on, calc_bars_count = indexReplay ? 1050 : 600)
+    // f_run retires legs on completed days. Check the current trading day
+    // even if a leg was outside the visible chain when the wick crossed it.
+    int legDay = time_tradingday
+    var float legHigh = na
+    var float legLow = na
+    if na(legHigh) or legDay != legDay[1]
+        legHigh := barHi
+        legLow := barLo
+    else
+        legHigh := math.max(legHigh, barHi)
+        legLow := math.min(legLow, barLo)
+
+    // ---------- NEXT: the 4H is in force when the 4H bar in progress has traded beyond the last completed 4H bar's high
+    // or low. Held for the whole 4H bar. Only on charts finer than 4H. nx: 1 up, -1 down, 0 neither or both
+    bool nxOn = nextOn and onL and timeframe.in_seconds() < 14400
+    [h4H, h4L] = request.security(bookId, nxOn ? "240" : timeframe.period, [high[1], low[1]], lookahead = barmerge.lookahead_on, calc_bars_count = indexReplay ? 5200 : 1800)
+    var float nxH = na
+    var float nxL = na
+    if timeframe.change("240") or na(nxH)
+        nxH := barHi
+        nxL := barLo
+    else
+        nxH := math.max(nxH, barHi)
+        nxL := math.min(nxL, barLo)
+    int nx = not nxOn ? 0 : (nxH > h4H ? 1 : 0) - (nxL < h4L ? 1 : 0)
+
+    bool htM = showHtf and onL and timeframe.in_seconds() < timeframe.in_seconds("1M")
+    bool htW = showHtf and onL and timeframe.in_seconds() < timeframe.in_seconds("1W")
+    [mH1, mL1, mT1, mA0, mA1, mA2, mB0, mB1, mB2, mP0, mP1, mP2, mQ0, mQ1, mQ2] = request.security(bookId, htM ? "1M" : timeframe.period, f_htf(), lookahead = barmerge.lookahead_on, calc_bars_count = 180)
+    [vH1, vL1, vT1, vA0, vA1, vA2, vB0, vB1, vB2, vP0, vP1, vP2, vQ0, vQ1, vQ2] = request.security(bookId, htW ? "1W" : timeframe.period, f_htf(), lookahead = barmerge.lookahead_on, calc_bars_count = 300)
+    [mDn, mTd, mUp, mTu, monthHit] = f_rung("1M", htM, mH1, mL1, mT1, mA0, mA1, mA2, mB0, mB1, mB2, mP0, mP1, mP2, mQ0, mQ1, mQ2, barLo, barHi, indexReplay, priorML, priorMH)
+    [vDn, vTd, vUp, vTu, weekHit] = f_rung("1W", htW, vH1, vL1, vT1, vA0, vA1, vA2, vB0, vB1, vB2, vP0, vP1, vP2, vQ0, vQ1, vQ2, barLo, barHi, indexReplay, priorWL, priorWH)
+
+    bool refreshLo = newHour or changedHour or lqLo < oldLo
+    bool refreshHi = newHour or changedHour or lqHi > oldHi
+    [dDn, dTd] = f_drung(eLo, eLoT, true, lqLo, lqHi, refreshLo and not eventsOnly)
+    [dUp, dTu] = f_drung(eHi, eHiT, false, lqLo, lqHi, refreshHi and not eventsOnly)
+
+    // The completed-hour list still contains levels hit within this hour.
+    // Coarser charts also need the list from the previous chart candle.
+    var array<float> dayLowList = array.new_float()
+    var array<float> dayHighList = array.new_float()
+    // Above 60m, the first chart candle of a new session can already
+    // have taken yesterday's extreme before the last hour is delivered.
+    var bool sawDayStart = false
+    if lLtf and not na(legDay[1]) and legDay != legDay[1]
+        if sawDayStart
+            dayLowList.push(legLow[1])
+            dayHighList.push(legHigh[1])
+        sawDayStart := true
+    string dayHit = showHtf and onL ? f_breaks(lLtf ? dayLowList : eLo, lLtf ? dayHighList : eHi, oldLo, oldHi, barLo, barHi) : "_"
+    if lLtf
+        dayLowList := dDn.copy()
+        dayHighList := dUp.copy()
+
+    // ---------- the chain
+    // lines shown on the last bar (price, chart bar it starts on, side) and the ones taken since (price, from, to, side)
+    TRACE_KEEP = 24
+    var array<float> ppP = array.new_float()
+    var array<int>   ppT = array.new_int()
+    var array<int>   ppS = array.new_int()
+    var array<float> gdP = array.new_float()
+    var array<int>   gdA = array.new_int()
+    var array<int>   gdB = array.new_int()
+    var array<int>   gdS = array.new_int()
+    // this bar's lines: price, start, side, label, transparency, width, far edge of the gap it sits on (na for none)
+    array<float>  cP = array.new_float()
+    array<int>    cT = array.new_int()
+    array<int>    cS = array.new_int()
+    array<string> cX = array.new_string()
+    array<int>    cA = array.new_int()
+    array<int>    cW = array.new_int()
+    array<float>  cG = array.new_float()
+
+    var string swingHit = "_"
+    // The separate five-minute clock only publishes D/W/M events.
+    // It never needs swing ranking, chart traces or display strings.
+    if not eventsOnly and onL and not na(dA) and dA > 0
+        // (1) a line shown on the last bar that this bar traded through is taken: it leaves a trace that ends here
+        if not remote and ppP.size() > 0
+            for [i, p] in ppP
+                int sd = ppS.get(i)
+                if sd < 0 ? barLo < p : barHi > p
+                    bool has = false
+                    if gdP.size() > 0
+                        for [j, q] in gdP
+                            if q == p and gdS.get(j) == sd and gdA.get(j) == ppT.get(i)
+                                has := true
+                                break
+                    if not has
+                        gdP.push(p)
+                        gdA.push(ppT.get(i))
+                        gdB.push(time)
+                        gdS.push(sd)
+            while gdP.size() > TRACE_KEEP
+                gdP.shift()
+                gdA.shift()
+                gdB.shift()
+                gdS.shift()
+        // (2) a remembered pool whose far end price has traded through is taken
+        float swingLo = na
+        float swingHi = na
+        int hv = hdP.size() - 1
+        while hv >= 0
+            float hpv = hdP.get(hv)
+            if hdS.get(hv) < 0 ? barLo < hpv : barHi > hpv
+                if hdS.get(hv) < 0
+                    swingLo := na(swingLo) ? hpv : math.min(swingLo, hpv)
+                else
+                    swingHi := na(swingHi) ? hpv : math.max(swingHi, hpv)
+                f_hdDrop(hv, hdP, hdN, hdT, hdS)
+            hv -= 1
+        swingHit := f_record(swingHit, swingLo, swingHi)
+        while hdP.size() > HD_CAP
+            f_hdDrop(0, hdP, hdN, hdT, hdS)
+        // (3) this bar's groups of untaken swing points
+        // With an unchanged snapshot, tolerance and hourly range the
+        // same points qualify. Reach and daily legs still run every bar.
+        if refreshLo or refreshHi or na(dA[1]) or dA[1] != dA
+            ucP.clear()
+            ucQ.clear()
+            ucN.clear()
+            ucM.clear()
+            ucT.clear()
+            ucS.clear()
+            if not na(qLp) and not na(qHp)
+                f_lqSide(qLp, qLc, -1, poolK * dA, lqLo, lqHi, ucP, ucQ, ucN, ucM, ucT, ucS)
+                f_lqSide(qHp, qHc, 1, poolK * dA, lqLo, lqHi, ucP, ucQ, ucN, ucM, ucT, ucS)
+        // (4) daily legs: a remembered pool inside a leg goes, and the leg's start is remembered as a pool
+        array<float> lgB = legOn ? array.from(ja0, ja3, ja6, jb0, jb3, jb6) : array.new_float()
+        array<float> lgT = array.from(ja1, ja4, ja7, jb1, jb4, jb7)
+        array<int>   lgX = array.from(ja2, ja5, ja8, jb2, jb5, jb8)
+        float sameD = 3 * poolK * dA
+        for [i, b] in lgB
+            if not na(b) and (i < 3 ? b > legLow : b < legHigh)
+                lgB.set(i, na)
+            else if not na(b)
+                int sd = i < 3 ? -1 : 1
+                bool has = false
+                int hw = hdP.size() - 1
+                while hw >= 0
+                    float hp = hdP.get(hw)
+                    if hdS.get(hw) == sd
+                        if math.abs(hp - b) <= sameD
+                            has := true
+                        else if (b - hp) * sd > 0 and (hp - lgT.get(i)) * sd >= 0
+                            f_hdDrop(hw, hdP, hdN, hdT, hdS)
+                    hw -= 1
+                if not has and (barClose - b) * sd < 0 and math.abs(barClose - b) <= reachK * dA
+                    hdP.push(b)
+                    hdN.push(1)
+                    hdT.push(f_org(b, lgX.get(i), sd < 0))
+                    hdS.push(sd)
+        // (5) every clear group (two or more points, or a daily swing point) is remembered as a pool at its far end. A
+        // group at a pool already remembered (within three chain steps of it, or spanning it) is that pool: its count is
+        // refreshed and the line moves only when the group reaches farther from price
+        int nc = ucP.size()
+        if nc > 0
+            for k = 0 to nc - 1
+                int side = ucS.get(k)
+                if math.abs(barClose - ucQ.get(k)) <= reachK * dA
+                    float gp = ucP.get(k)
+                    float gq = ucQ.get(k)
+                    int h = -1
+                    if hdP.size() > 0
+                        for [m, hp] in hdP
+                            if hdS.get(m) == side and (math.abs(hp - gp) <= sameD or (hp >= math.min(gp, gq) and hp <= math.max(gp, gq)))
+                                h := m
+                                break
+                    if h < 0 and ucN.get(k) < 2 and ucM.get(k) != 1
+                        continue
+                    bool inLeg = false
+                    if lgB.size() > 0
+                        for [i, b] in lgB
+                            if not na(b) and (i < 3) == (side < 0) and (b - gp) * side > sameD and (gp - lgT.get(i)) * side >= 0
+                                inLeg := true
+                                break
+                    if not inLeg
+                        if h >= 0
+                            if side < 0 ? gp < hdP.get(h) : gp > hdP.get(h)
+                                hdP.set(h, gp)
+                                hdT.set(h, f_org(gp, ucT.get(k), side < 0))
+                            hdN.set(h, ucN.get(k))
+                        else
+                            hdP.push(gp)
+                            hdN.push(ucN.get(k))
+                            hdT.push(f_org(gp, ucT.get(k), side < 0))
+                            hdS.push(side)
+        // Historical dated bars still update every pool, gap and sweep.
+        // Only the visible end of replay needs the ranked labels.
+        if showBook
+            // (6) each side: the nearest swing pool, the daily pools and the nearest weekly and monthly pool, nearest first.
+            // Pools within one chain step of each other use the price of the highest timeframe, then the far end on ties. The nearest nShow are shown, then the
+            // nearest weekly or monthly pool beyond them when none of those shown is one
+            float foldD = poolK * dA
+            for s = 0 to 1
+                int side = s == 0 ? -1 : 1
+                array<float> kP = array.new_float()
+                array<int>   kT = array.new_int()
+                array<int>   kN = array.new_int()
+                array<int>   kH = array.new_int()
+                int pick = -1
+                float best = na
+                if hdP.size() > 0
+                    for [m, hp] in hdP
+                        float dist = math.abs(barClose - hp)
+                        if hdS.get(m) == side and dist <= reachK * dA and (na(best) or dist < best)
+                            pick := m
+                            best := dist
+                if pick >= 0
+                    kP.push(hdP.get(pick))
+                    kT.push(hdT.get(pick))
+                    kN.push(hdN.get(pick))
+                    kH.push(0)
+                for tfk = 1 to 3
+                    array<float> rp = side < 0 ? (tfk == 1 ? dDn : tfk == 2 ? vDn : mDn) : (tfk == 1 ? dUp : tfk == 2 ? vUp : mUp)
+                    array<int>   rt = side < 0 ? (tfk == 1 ? dTd : tfk == 2 ? vTd : mTd) : (tfk == 1 ? dTu : tfk == 2 ? vTu : mTu)
+                    if rp.size() > 0
+                        for [i, q] in rp
+                            if (tfk == 1 or i == 0) and (q - barClose) * side >= 0
+                                kP.push(q)
+                                kT.push(rt.get(i))
+                                kN.push(1)
+                                kH.push(tfk)
+                if kP.size() > 0
+                    array<float> kD = array.new_float()
+                    for q in kP
+                        kD.push(math.abs(q - barClose))
+                    array<int> od = kD.sort_indices(order.ascending)
+                    // clusters: first price, selected price, its origin, members, highest timeframe
+                    array<float> zA = array.new_float()
+                    array<float> zP = array.new_float()
+                    array<int>   zT = array.new_int()
+                    array<int>   zN = array.new_int()
+                    array<int>   zH = array.new_int()
+                    for i in od
+                        float q = kP.get(i)
+                        int z = zP.size() - 1
+                        if z >= 0 and math.abs(q - zA.get(z)) <= foldD
+                            zN.set(z, math.max(zN.get(z), kN.get(i)))
+                            int prevTier = zH.get(z)
+                            int tier = kH.get(i)
+                            zH.set(z, math.max(prevTier, tier))
+                            if tier > prevTier or (tier == prevTier and math.abs(q - barClose) > math.abs(zP.get(z) - barClose))
+                                zP.set(z, q)
+                                zT.set(z, kT.get(i))
+                        else
+                            zA.push(q)
+                            zP.push(q)
+                            zT.push(kT.get(i))
+                            zN.push(kN.get(i))
+                            zH.push(kH.get(i))
+                    int shown = 0
+                    bool big = false
+                    for z = 0 to zP.size() - 1
+                        bool isBig = zH.get(z) >= 2
+                        if shown < nShow or (isBig and not big)
+                            int hh = zH.get(z)
+                            int nn = zN.get(z)
+                            float g = gapOn ? f_gapAt(zP.get(z), side, dA, lqLo, lqHi, gUc, gUm, gDc, gDm) : na
+                            string tx = (nx == side ? (shown == 0 ? "NEXT" : "THEN") : "LIQ") + (hh == 3 ? " M" : hh == 2 ? " W" : hh == 1 ? " D" : " Swing") + (nn >= 2 ? " x" + str.tostring(nn) : "") + (na(g) ? "" : " + GAP")
+                            cP.push(zP.get(z))
+                            cT.push(zT.get(z))
+                            cS.push(side)
+                            cX.push(tx)
+                            cA.push(nx == side ? (shown == 0 ? 0 : 35) : nx == 0 ? (shown == 0 ? 15 : 45) : (shown == 0 ? 45 : 65))
+                            cW.push(hh + 1)
+                            cG.push(g)
+                            shown += 1
+                            big := big or isBig
+    if not remote
+        // Each output array is fresh on every bar and read-only downstream.
+        ppP := cP
+        ppT := cT
+        ppS := cS
+    if remote
+        dayHit := f_tagBreak(dayHit, dA, oldLo, oldHi, gUc, gUm, gDc, gDm)
+        weekHit := f_tagBreak(weekHit, dA, oldLo, oldHi, gUc, gUm, gDc, gDm)
+        monthHit := f_tagBreak(monthHit, dA, oldLo, oldHi, gUc, gUm, gDc, gDm)
+    [cP, cT, cS, cX, cA, cW, cG, gdP, gdA, gdB, gdS, dA, swingHit, dayHit, weekHit, monthHit]
+
+[cP, cT, cS, cX, cA, cW, cG, gdP, gdA, gdB, gdS, chartAtr, _, _, _, _] = f_chain(false, false)
+
+// Previous session closes are reference prices only. Track them outside the
+// liquidity chain, including gaps that fill before an hourly candle completes.
+// Each written call has its own book in the symbol's own trading calendar.
+f_gapLevels(bool enabled, float dailyAtr, bool history, float basis = 0.0, int seedBack = 0) =>
+    float pxO = open[seedBack] + basis
+    float pxH = high + basis
+    float pxL = low + basis
+    float pxC = close + basis
+    var array<float> active = array.new_float()
+    var array<int> born = array.new_int()
+    var array<float> done = array.new_float()
+    var array<int> starts = array.new_int()
+    var array<int> ends = array.new_int()
+    var float up = na
+    var float down = na
+    var int upTime = na
+    var int downTime = na
+    var float prior = na
+    var int priorAt = na
+    var int priorEnd = na
+    var int priorDay = na
+    // Equity charts use regular hours even when pre/post candles are visible.
+    // A continuous market crossing midnight has no session break.
+    if enabled and (not f_fundType() or session.ismarket)
+        bool nextDay = not na(priorAt) and time_tradingday != priorDay
+        if nextDay and time > priorEnd
+            float distance = math.abs(pxO - prior)
+            if distance > 0 and (minGapAtr == 0 or (dailyAtr > 0 and distance >= minGapAtr * dailyAtr))
+                active.push(prior)
+                born.push(priorAt)
+        // An older gap can be skipped entirely at another open. Reclassify it
+        // on the new side, but retire it only if a bar contains the price.
+        if nextDay or seedBack > 0 or (not na(up) and pxH >= up) or (not na(down) and pxL <= down)
+            up := na
+            down := na
+            upTime := na
+            downTime := na
+            int i = active.size() - 1
+            while i >= 0
+                float p = active.get(i)
+                bool touched = pxL <= p and p <= pxH
+                // A gap between staged candles is not a fill.
+                if not touched and seedBack > 0
+                    for k = 1 to seedBack
+                        if low[k] + basis <= p and p <= high[k] + basis
+                            touched := true
+                            break
+                if touched
+                    if history and filledCount > 0
+                        done.push(p)
+                        starts.push(born.get(i))
+                        ends.push(time)
+                        if done.size() > filledCount
+                            done.shift()
+                            starts.shift()
+                            ends.shift()
+                    active.remove(i)
+                    born.remove(i)
+                else if p > pxH and (na(up) or p < up)
+                    up := p
+                    upTime := born.get(i)
+                else if p < pxL and (na(down) or p > down)
+                    down := p
+                    downTime := born.get(i)
+                i -= 1
+        prior := pxC
+        priorAt := time
+        priorEnd := time_close
+        priorDay := time_tradingday
+    [up, upTime, down, downTime, done, starts, ends]
+
+bool ownGaps = onL and nativeOn and fillMode != "Off"
+[fillAbove, fillAboveAt, fillBelow, fillBelowAt, filled, filledStarts, filledEnds] = f_gapLevels(ownGaps, chartAtr, true)
+
+// 4. Export the paired market and verify dated index contracts.
+// Everything up through sorting, folding, gap tests and NEXT runs in the
+// source market. Keep the source clock and higher-timeframe events separate from the active rows.
+f_peer(simple bool indexReplay = false, float shift = 0.0, float priorML = na, float priorMH = na, float priorWL = na, float priorWH = na, bool showBook = true, int seedBack = 0) =>
+    [p, _, side, names, alpha, thickness, gaps, _, _, _, _, atr, sw, dy, wk, mo] = f_chain(true, false, indexReplay, shift, priorML, priorMH, priorWL, priorWH, showBook, seedBack)
+    [gapUpPx, _, gapDownPx, _, _, _, _] = f_gapLevels(fillMode == "Both markets", atr, false, shift, seedBack)
+    bool validType = str.endswith(otherId, "1!") ? syminfo.type == "futures" : bitcoinPair ? f_btcFeed(otherId) : f_fundType() and syminfo.currency == "USD"
+    bool valid = (indexReplay ? syminfo.root == indexRoot and syminfo.mintick == indexTick : ticker.standard(syminfo.tickerid) == otherId) and validType
+    int state = not valid ? -1 : na(atr) or atr <= 0 ? 0 : 1
+    var string payload = ""
+    var array<float> oldP = array.new_float()
+    var array<string> oldNames = array.new_string()
+    var array<int> oldSide = array.new_int()
+    var array<int> oldAlpha = array.new_int()
+    var array<float> oldGaps = array.new_float()
+    bool changed = p.size() != oldP.size()
+    if not changed
+        for [i, v] in p
+            if v != oldP.get(i) or names.get(i) != oldNames.get(i) or side.get(i) != oldSide.get(i) or alpha.get(i) != oldAlpha.get(i) or nz(gaps.get(i)) != nz(oldGaps.get(i))
+                changed := true
+                break
+    if state == 1 and changed
+        array<string> rows = array.new_string()
+        for [i, v] in p
+            float edge = gaps.get(i)
+            string gapText = na(edge) ? "_" : str.tostring(edge, "0.##########")
+            rows.push(array.from(str.tostring(v, "0.##########"), str.tostring(side.get(i)), names.get(i), str.tostring(alpha.get(i)), str.tostring(thickness.get(i)), gapText).join("|"))
+        oldP := p
+        oldNames := names
+        oldSide := side
+        oldAlpha := alpha
+        oldGaps := gaps
+        payload := rows.join("~")
+    var string major = "_~_~_"
+    if dy != dy[1] or wk != wk[1] or mo != mo[1]
+        major := dy + "~" + wk + "~" + mo
+    [time, time_close, close + shift, state, state == 1 ? payload : "", sw, major, time_tradingday, gapUpPx, gapDownPx]
+
+// Price the active contract at the replay cursor, then compare it with
+// the adjusted 1! series using a completed bar. No expiry-day guesses or current-contract ID.
+type IndexRef
+    int ended
+    int day
+    float o
+    float h
+    float l
+    float c
+    float v
+
+f_quarter(int t, int shift) =>
+    int q = int((month(t, NY) - 1) / 3) + shift
+    indexStem + str.substring("HMUZ", q % 4, q % 4 + 1) + str.tostring(year(t, NY) + int(q / 4))
+
+// Dated quotes end at expiry. Only the two continuous references need
+// to reach from the current contract all the way back to the replay.
+f_indexRef(string id, simple int bars) =>
+    [te, td, o, h, l, c, v] = request.security(id, "240", [time_close[1], time_tradingday[1], open[1], high[1], low[1], close[1], volume[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = bars)
+    IndexRef.new(te, td, o, h, l, c, v)
+
+f_indexMatch(IndexRef r, IndexRef v, float shift) =>
+    not na(r) and not na(v) and r.ended == v.ended and r.day == v.day and r.o + shift == v.o and r.h + shift == v.h and r.l + shift == v.l and r.c + shift == v.c and r.v > 0 and r.v == v.v
+
+// Accumulate completed days for each week and month. Each returned value
+// comes from yesterday or earlier. The dated feed checks the period keys.
+f_indexDays() =>
+    var float ml = na
+    var float mh = na
+    var float wl = na
+    var float wh = na
+    ml := timeframe.change("1M") or na(ml) ? low : math.min(ml, low)
+    mh := timeframe.change("1M") or na(mh) ? high : math.max(mh, high)
+    wl := timeframe.change("1W") or na(wl) ? low : math.min(wl, low)
+    wh := timeframe.change("1W") or na(wh) ? high : math.max(wh, high)
+    int m = time("1M")
+    int w = time("1W")
+    [m[1], w[1], ml[1], mh[1], wl[1], wh[1]]
+
+type IndexMoment
+    int start
+    int finish
+    int day
+    float px
+    float delta
+    string rows
+    string sw
+    string major
+    float gapH
+    float gapL
+
+// Execute on dated 5m bars, including overnight. A continuous contract
+// can change its adjustment at a session boundary. Wait for both hourly
+// feeds to finish before using the opening prints from that hour.
+// Stage the overnight opening range locally until that comparison passes.
+f_indexMoment() =>
+    [monthKey, weekKey, ml, mh, wl, wh] = request.security(indexAdj, "1D", f_indexDays(), lookahead = barmerge.lookahead_on, calc_bars_count = 1050)
+    bool sameM = monthKey == time("1M")
+    bool sameW = weekKey == time("1W")
+    // A dated contract ends at expiry. Use the host cursor only to bound
+    // the work and the size of the payload, never to derive a price.
+    int hostCursor = request.security(syminfo.main_tickerid, timeframe.main_period, last_bar_time, gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, calc_bars_count = 16000)
+    [at, ae, ad, ao, ac, prevEnd, prevPrice, warm] = request.security(indexAdj, "60", [time, time_close, time_tradingday, open, close, time_close[1], close[1], time[4399]], lookahead = barmerge.lookahead_off, calc_bars_count = 19000)
+    [rt, re, rd, ro, rc] = request.security(indexRaw, "60", [time, time_close, time_tradingday, open, close], lookahead = barmerge.lookahead_off, calc_bars_count = 19000)
+    var bool intact = false
+    var float delta = na
+    var int pending = na
+    var int pendingStart = na
+    var float first = na
+    var int beforeEnd = na
+    var float beforePrice = na
+    bool newDay = timeframe.change("D") or na(time[1])
+    bool split = not newDay and time != time_close[1]
+    if newDay
+        intact := time == time("D")
+        delta := na
+    if newDay or split
+        // A legitimate holiday pause resumes at an independently verified
+        // hour boundary. A missing five-minute candle invalidates the day.
+        intact := intact and (newDay or (na(pending) and not na(delta))) and time == time("60")
+        pending := bar_index
+        pendingStart := time
+        first := open
+        beforeEnd := split ? time_close[1] : na
+        beforePrice := split ? close[1] : na
+
+    int seedBack = 0
+    if intact and not na(pending) and time_close == time_close("60")
+        seedBack := bar_index - pending
+        float shift = math.round(ao - ro, 8)
+        bool aligned = at == pendingStart and rt == at and ae == time_close and re == ae and ad == time_tradingday and rd == ad
+        bool quotes = first == ro and rc == close and rc + shift == ac and (na(delta) or delta == shift)
+        bool joined = na(beforeEnd) or (beforeEnd == prevEnd and beforePrice + shift == prevPrice)
+        intact := aligned and quotes and joined and not na(warm) and seedBack >= 0 and seedBack < 12 and not na(shift)
+        delta := intact ? shift : na
+        pending := na
+
+    float confirmedPrice = na
+    string packet = ""
+    if time >= hostCursor - 34 * 86400000 and intact and na(pending) and not na(delta) and not na(monthKey) and not na(weekKey)
+        bool showBook = time_close >= hostCursor
+        [_, _, p, state, levels, sw, major, _, above, below] = f_peer(true, delta, sameM ? ml : na, sameM ? mh : na, sameW ? wl : na, sameW ? wh : na, showBook, seedBack)
+        int nyMinute = hour(time, NY) * 60 + minute(time, NY)
+        // Keep the six extra days of engine warm-up local to this request.
+        if state == 1 and time >= hostCursor - 28 * 86400000 and nyMinute >= 570 and nyMinute < 960
+            confirmedPrice := p
+            // Preserve the numeric price without any conversion to ETF ticks.
+            // Delta has already been normalized to eight decimal places.
+            packet := str.tostring(delta, "0.########") + "^" + sw + "^" + major
+            if showBook
+                string gapH = na(above) ? "_" : str.tostring(above, "0.##########")
+                string gapL = na(below) ? "_" : str.tostring(below, "0.##########")
+                packet += "^x" + levels + "^" + gapH + "^" + gapL
+    [time, time_close, time_tradingday, confirmedPrice, packet]
+
+// Keep object references out of the intrabar request. Reconstruct only this
+// chart candle. A missing source bar must still invalidate the whole window.
+f_readMoment(int started, int ended, int day, float px, string packet) =>
+    IndexMoment item = na
+    if not na(px) and not na(packet) and str.length(packet) > 0
+        array<string> fields = str.split(packet, "^")
+        bool full = fields.size() == 6
+        if fields.size() == 3 or full
+            float offsetPx = str.tonumber(fields.get(0))
+            string rows = full ? str.substring(fields.get(3), 1) : ""
+            float gapH = full and fields.get(4) != "_" ? str.tonumber(fields.get(4)) : na
+            float gapL = full and fields.get(5) != "_" ? str.tonumber(fields.get(5)) : na
+            if not na(offsetPx)
+                item := IndexMoment.new(started, ended, day, px, offsetPx, rows, fields.get(1), fields.get(2), gapH, gapL)
+    item
+
+f_indexStream(string id) =>
+    var array<IndexMoment> batch = array.new<IndexMoment>()
+    batch.clear()
+    if timeframe.in_seconds() > 300
+        [starts, ends, days, prices, packets] = request.security_lower_tf(id, "5", f_indexMoment(), ignore_invalid_symbol = true, ignore_invalid_timeframe = true, calc_bars_count = 24500)
+        if not na(starts)
+            for [i, t] in starts
+                batch.push(f_readMoment(t, ends.get(i), days.get(i), prices.get(i), packets.get(i)))
+    else
+        [t, e, d, price, packet] = request.security(id, "5", f_indexMoment(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true, calc_bars_count = 24500)
+        batch.push(f_readMoment(t, e, d, price, packet))
+    batch
+
+// Skip the extra contexts on live charts and all other pairs. The 16k
+// continuous 5m sample is the shortest of LIQ's regular input windows.
+const int DAY_MS = 86400000
+var int replayAnchor = last_bar_time
+bool archive = mapOn and indexPair and useAdjusted and timeframe.isminutes and timeframe.in_seconds() <= 14400 and (timeframe.in_seconds() <= 300 or timeframe.in_seconds() == 600 or timeframe.in_seconds() % 900 == 0) and timenow - replayAnchor > 65 * DAY_MS
+string selected = ""
+float adjustment = na
+array<IndexMoment> ticks = na
+IndexMoment verified = na
+bool archiveOK = false
+bool pairedOK = false
+string archiveReason = futureName + " history unavailable · No verified contract"
+if archive and time >= replayAnchor - 28 * DAY_MS
+    // Keep both symbols available through the turn of the calendar quarter.
+    int candidatesAt = math.min(time, replayAnchor)
+    string a = f_quarter(candidatesAt, 0)
+    string b = f_quarter(candidatesAt, 1)
+    IndexRef rawRef = f_indexRef(indexRaw, 5200)
+    IndexRef adjRef = f_indexRef(indexAdj, 5200)
+    IndexRef refA = f_indexRef(a, 1200)
+    IndexRef refB = f_indexRef(b, 1200)
+    bool recent = not na(rawRef) and not na(adjRef) and rawRef.day == time_tradingday and rawRef.ended <= time and time - rawRef.ended < 14400000
+    float diff = recent ? math.round(adjRef.c - rawRef.c, 8) : na
+    bool shiftOK = recent and f_indexMatch(rawRef, adjRef, diff)
+    bool useA = shiftOK and f_indexMatch(rawRef, refA, 0)
+    bool useB = shiftOK and f_indexMatch(rawRef, refB, 0)
+    if useA != useB
+        selected := useA ? a : b
+        adjustment := diff
+        archiveReason := futureName + " mapping paused · Missing or inconsistent intraday history"
+        // Replay steps use realtime request rules. Load the next quarter
+        // on historical data, then discard it until this market’s 1! feed confirms a switch.
+        int prime = barstate.islastconfirmedhistory and selected != b ? 1 : 0
+        for k = prime to 0
+            ticks := f_indexStream(k == 0 ? selected : b)
+        if not na(ticks) and ticks.size() > 0
+            int tfSec = timeframe.in_seconds()
+            int expected = tfSec < 300 ? int(math.floor(time_close / 300000)) * 300000 - 300000 : time
+            bool good = true
+            for tick in ticks
+                if na(tick) or tick.day != time_tradingday or tick.delta != adjustment or tick.start != expected or tick.finish != expected + 300000 or tick.finish > time_close
+                    good := false
+                    break
+                expected += 300000
+            if good and (tfSec < 300 or expected == time_close)
+                verified := ticks.last()
+                archiveOK := true
+                pairedOK := true
+
+// 5. Match completed quarter hours by timestamp.
+// Four source closes allow one forming bar and three completed matches.
+// Encode a cash session's last close by negating its timestamp. No chart
+// arrays or rolling text histories need to pass between the two feeds.
+f_recent() =>
+    var int t0 = na
+    var int t1 = na
+    var int t2 = na
+    var int t3 = na
+    var float p0 = na
+    var float p1 = na
+    var float p2 = na
+    var float p3 = na
+    int minuteNY = hour(time, NY) * 60 + minute(time, NY)
+    // Bitcoin follows actual bars from each feed, including during weekends.
+    bool inHours = bitcoinPair or (syminfo.type == "futures" ? minuteNY >= 570 and minuteNY < 960 : session.ismarket)
+    if inHours and close > 0 and time_close - time == 900000
+        t3 := t2
+        t2 := t1
+        t1 := t0
+        t0 := not bitcoinPair and session.islastbar_regular ? -time_close : time_close
+        p3 := p2
+        p2 := p1
+        p1 := p0
+        p0 := close
+    [t0, p0, t1, p1, t2, p2, t3, p3]
+
+// Store a few *matched* quarters. A 30m or 60m host may contain a newer
+// rate than the sweep, so ratio[1] alone cannot supply the correct basis.
+var array<int> rateTimes = array.new_int()
+var array<float> rateValues = array.new_float()
+var array<bool> rateFinals = array.new_bool()
+f_cacheRate(int ct, float cash, int ft, float fut, int cutoff) =>
+    int t = math.abs(ct)
+    if not na(t) and t == math.abs(ft) and t <= cutoff and cash > 0 and fut > 0 and (rateTimes.size() == 0 or t > rateTimes.last())
+        rateTimes.push(t)
+        rateValues.push(fut / cash)
+        rateFinals.push(not bitcoinPair and (ct < 0 or hour(t, NY) * 60 + minute(t, NY) == lastMatchMinute))
+        if rateTimes.size() > (archive ? 24 : 12)
+            rateTimes.shift()
+            rateValues.shift()
+            rateFinals.shift()
+    0
+
+// Only use quarter-hours whose final 5m candle was validated in this bar.
+// This also prevents the incoming quarter from seeding a pre-roll rate.
+type QuarterClose
+    int stamp
+    float px
+    bool finalBar
+
+// 10,000 dated quarter-hours cover the 24,500 five-minute input bars
+// with room for thin periods. Keep the ETF’s full replay history.
+f_quarters(string id, simple int bars) =>
+    array<QuarterClose> list = array.new<QuarterClose>()
+    if timeframe.in_seconds() > 900
+        [stamps, prices, flags] = request.security_lower_tf(id, "15", [time_close, close, session.islastbar_regular], ignore_invalid_symbol = true, ignore_invalid_timeframe = true, calc_bars_count = bars)
+        if not na(stamps)
+            for [k, t] in stamps
+                list.push(QuarterClose.new(t, prices.get(k), flags.get(k)))
+    else
+        [stamp, price, flag] = request.security(id, "15", [time_close, close, session.islastbar_regular], lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true, calc_bars_count = bars)
+        list.push(QuarterClose.new(stamp, price, flag))
+    list
+
+f_archivePairs(int cutoff, string priceId) =>
+    array<QuarterClose> cash = f_quarters(fundId, 22500)
+    array<QuarterClose> fut = na
+    string nextId = f_quarter(replayAnchor, 1)
+    int prime = barstate.islastconfirmedhistory and priceId != nextId ? 1 : 0
+    for k = prime to 0
+        fut := f_quarters(k == 0 ? priceId : nextId, 10000)
+    int count = 0
+    bool complete = true
+    for tick in ticks
+        int t = tick.finish
+        if t > time and t <= cutoff and t % 900000 == 0
+            if na(cash) or na(fut) or cash.size() <= count or fut.size() <= count
+                complete := false
+                break
+            QuarterClose c = cash.get(count)
+            QuarterClose f = fut.get(count)
+            if na(c) or na(f) or c.stamp != t or f.stamp != t or not (c.px > 0 and f.px > 0 and f.px + tick.delta == tick.px)
+                complete := false
+                break
+            count += 1
+    int newest = na
+    float value = na
+    bool finalCash = false
+    if complete and count > 0
+        for i = 0 to count - 1
+            QuarterClose c = cash.get(i)
+            QuarterClose f = fut.get(i)
+            f_cacheRate(c.finalBar ? -c.stamp : c.stamp, c.px, f.stamp, f.px, cutoff)
+        newest := rateTimes.last()
+        value := rateValues.last()
+        finalCash := rateFinals.last()
+        if smoothRate
+            array<float> samples = array.new_float()
+            for i = rateTimes.size() - 1 to math.max(0, rateTimes.size() - 3)
+                if math.floor(newest / 86400000) != math.floor(rateTimes.get(i) / 86400000)
+                    break
+                samples.push(rateValues.get(i))
+            value := samples.median()
+    [newest, value, finalCash, newest, newest, complete]
+
+f_recentPairs(int cutoff) =>
+    [c0, a0, c1, a1, c2, a2, c3, a3] = request.security(fundId, "15", f_recent(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+    [f0, b0, f1, b1, f2, b2, f3, b3] = request.security(futureId, "15", f_recent(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+    if sweepMode != "Off" and showHtf and tookN > 0
+        // Both feeds normally advance together. Reconcile by timestamp
+        // when they do not, without manufacturing a price for either leg.
+        if math.abs(c0) == math.abs(f0) and math.abs(c1) == math.abs(f1) and math.abs(c2) == math.abs(f2) and math.abs(c3) == math.abs(f3)
+            f_cacheRate(c3, a3, f3, b3, cutoff)
+            f_cacheRate(c2, a2, f2, b2, cutoff)
+            f_cacheRate(c1, a1, f1, b1, cutoff)
+            f_cacheRate(c0, a0, f0, b0, cutoff)
+        else if not na(c0) and not na(f0) and (rateTimes.size() == 0 or math.min(math.abs(c0), math.abs(f0)) > rateTimes.last())
+            array<int> cTimes = array.from(c3, c2, c1, c0)
+            array<int> fTimes = array.from(math.abs(f3), math.abs(f2), math.abs(f1), math.abs(f0))
+            array<float> cPrices = array.from(a3, a2, a1, a0)
+            array<float> fPrices = array.from(b3, b2, b1, b0)
+            for [k, cs] in cTimes
+                int pos = fTimes.indexof(math.abs(cs))
+                if not na(cs) and pos >= 0
+                    f_cacheRate(cs, cPrices.get(k), fTimes.get(pos), fPrices.get(pos), cutoff)
+    int stamp = na
+    float rate = na
+    bool finalCash = false
+    bool historicalMatch = sweepMode != "Off" and not na(c0) and not na(f0) and math.abs(c0) == math.abs(f0) and math.abs(c0) <= cutoff and (na(c0[1]) or c0 != c0[1])
+    if historicalMatch or barstate.islastconfirmedhistory or barstate.islast
+        array<int> ct = array.from(c0, c1, c2, c3)
+        array<int> ft = array.from(math.abs(f0), math.abs(f1), math.abs(f2), math.abs(f3))
+        array<float> cp = array.from(a0, a1, a2, a3)
+        array<float> fp = array.from(b0, b1, b2, b3)
+        array<float> samples = array.new_float()
+        for [i, ctSigned] in ct
+            int t = math.abs(ctSigned)
+            if not na(t) and t <= cutoff
+                int j = ft.indexof(t)
+                if j >= 0 and cp.get(i) > 0 and fp.get(j) > 0
+                    if not na(stamp) and (bitcoinPair ? stamp - t != samples.size() * 900000 : math.floor(t / 86400000) != math.floor(stamp / 86400000))
+                        break
+                    if na(stamp)
+                        stamp := t
+                        finalCash := not bitcoinPair and (ctSigned < 0 or hour(t, NY) * 60 + minute(t, NY) == lastMatchMinute)
+                    samples.push(fp.get(j) / cp.get(i))
+                    // An hourly replay step can supply just the final quarter-hour.
+                    // By default, reloading the preceding samples cannot move the rate.
+                    if not smoothRate or samples.size() == 3
+                        break
+        if samples.size() > 0
+            rate := smoothRate ? samples.median() : samples.first()
+    [stamp, rate, finalCash, c0, f0, true]
+
+// Replay can deliver all futures intrabars while the ETF still shows its open.
+// Hold the last verified snapshot only on the same contract and adjustment.
+// The current 5m batch remains available for processing at confirmation.
+if archive and not barstate.isconfirmed
+    IndexMoment prior = verified[1]
+    bool same = selected != "" and selected == selected[1] and adjustment == adjustment[1]
+    bool carry = same and archiveOK[1] and pairedOK[1] and not na(prior) and time == time_close[1]
+    verified := carry ? prior : na
+    archiveOK := carry
+    pairedOK := carry
+    if not carry
+        archiveReason := "Waiting for a confirmed " + fundName + " close"
+
+[peerOpen, peerEnd, peerClose, peerState, peerRows, swingRow, majorRows, peerTradingDay, peerFillAbove, peerFillBelow] = if archive
+    if archiveOK
+        [verified.start, verified.finish, verified.px, 1, verified.rows, verified.sw, verified.major, verified.day, verified.gapH, verified.gapL]
+    else
+        [int(na), int(na), float(na), 0, "", "_", "_~_~_", int(na), float(na), float(na)]
+else if mapOn
+    request.security(peerId, timeframe.period, f_peer(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true, calc_bars_count = 16000)
+else
+    [int(na), int(na), float(na), 0, "", "_", "_~_~_", int(na), float(na), float(na)]
+
+var string dayRow = "_"
+var string weekRow = "_"
+var string monthRow = "_"
+if not na(majorRows) and (na(majorRows[1]) or majorRows != majorRows[1])
+    array<string> majorParts = str.split(majorRows, "~")
+    if majorParts.size() == 3
+        dayRow := majorParts.get(0)
+        weekRow := majorParts.get(1)
+        monthRow := majorParts.get(2)
+
+// Never let a developing 15m bar set its own rate.
+// A replay step can be in the past even while the chart bar is forming.
+// Live higher timeframes still accept completed 15m intervals mid-bar.
+int asOf = barstate.isconfirmed ? time_close : (archive or timeframe.in_seconds() <= 900 or timenow >= time_close ? time : timenow)
+var int pairAt = na
+var float ratio = na
+var bool atClose = false
+var string rateContract = ""
+var float rateBasis = na
+if archive and (not archiveOK or rateContract != selected or adjustment != rateBasis)
+    rateTimes.clear()
+    rateValues.clear()
+    rateFinals.clear()
+    pairAt := na
+    ratio := na
+    atClose := false
+    rateContract := selected
+    rateBasis := adjustment
+[matchedAt, matchedRate, matchedFinal, cashStamp, futureStamp, pairsValid] = if archive and archiveOK and barstate.isconfirmed
+    f_archivePairs(asOf, selected)
+else if mapOn and not archive
+    f_recentPairs(asOf)
+else
+    [int(na), float(na), false, int(na), int(na), false]
+if archive and archiveOK and barstate.isconfirmed and not pairsValid
+    pairedOK := false
+    archiveReason := futureName + " mapping paused · 5m and 15m closes could not be matched"
+    rateTimes.clear()
+    rateValues.clear()
+    rateFinals.clear()
+    pairAt := na
+    ratio := na
+    atClose := false
+if not na(matchedAt) and matchedAt <= asOf and matchedRate > 0 and (na(pairAt) or matchedAt > pairAt)
+    pairAt := matchedAt
+    ratio := matchedRate
+    atClose := matchedFinal
+
+int age = asOf - pairAt
+bool held = not na(pairAt) and (age >= 900000 or (atClose and age > 0))
+bool expired = not na(pairAt) and age >= 4 * 86400000
+int localMinute = hour(asOf, NY) * 60 + minute(asOf, NY)
+int weekDay = dayofweek(asOf, NY)
+bool expectPair = weekDay >= dayofweek.monday and weekDay <= dayofweek.friday and localMinute >= 585 and localMinute <= 960
+bool newDate = not na(pairAt) and math.floor(asOf / 86400000) != math.floor(pairAt / 86400000)
+// A stale intraday sample must never pass for a session close. Even with
+// overnight carry enabled, pause if the next cash session fails to update.
+bool stale = held and (bitcoinPair or not atClose or (newDate and expectPair))
+bool ready = mapOn and (not archive or (archiveOK and pairedOK)) and peerState == 1 and not na(peerEnd) and not na(pairAt) and pairAt <= asOf and ratio > 0 and not expired and not stale and (keepRate or not held)
+plot(ready ? ratio : na, title = "Futures / ETF or Bitcoin conversion", display = display.data_window, precision = 10, editable = false)
+
+f_when(int stamp) =>
+    str.format_time(stamp, "MMM d HH:mm", NY) + " ET"
+
+// 6. Draw the current state and expose alerts.
+// A single gap-side extreme for this chart. Compare completed 15m closes
+// to the opposite end of the candle that set the latest session extreme.
+f_gapPivot() =>
+    var int dayKey = na
+    var int lastEnd = na
+    var float lastPrice = na
+    var float priorClose = na
+    var float jump = 0.0
+    var float extreme = na
+    var float trigger = na
+    var int formed = na
+    var int confirmed = na
+    if not f_fundType() or session.ismarket
+        if na(dayKey) or time_tradingday != dayKey
+            dayKey := time_tradingday
+            priorClose := lastPrice
+            jump := not na(lastEnd) and time > lastEnd ? open - priorClose : 0.0
+            extreme := na
+            formed := na
+            confirmed := na
+        if jump != 0
+            bool upGap = jump > 0
+            if upGap ? low <= priorClose : high >= priorClose
+                // A fill ends the setup for the rest of the session.
+                jump := 0.0
+                confirmed := na
+            else if na(extreme) or (upGap ? low < extreme : high > extreme)
+                extreme := upGap ? low : high
+                trigger := upGap ? high : low
+                formed := time
+                confirmed := na
+            else if na(confirmed) and (upGap ? close > trigger : close < trigger)
+                confirmed := time_close
+        lastPrice := close
+        lastEnd := time_close
+    [dayKey, jump, extreme, formed, confirmed]
+
+bool watchPivot = onL and timeframe.isintraday and nativeOn and showGapPivot
+[pivotDay, gapMove, pivotPrice, pivotAt, pivotClose] = if watchPivot
+    request.security(syminfo.tickerid, "15", f_gapPivot(), lookahead = barmerge.lookahead_off, calc_bars_count = 384)
+else
+    [int(na), float(na), float(na), int(na), int(na)]
+
+// Retire a broken level even between 15m updates on faster charts. Hold
+// that decision until the next candidate so it cannot flash back on.
+bool gapLow = gapMove > 0
+var int brokenPivot = na
+if watchPivot and pivotDay == time_tradingday and not na(pivotClose) and (not f_fundType() or session.ismarket)
+    if gapLow ? low < pivotPrice : high > pivotPrice
+        brokenPivot := pivotAt
+bool pivotReady = watchPivot and pivotDay == time_tradingday and gapMove != 0 and not na(pivotClose) and pivotClose <= asOf and (na(brokenPivot) or pivotAt != brokenPivot) and (minGapAtr == 0 or (chartAtr > 0 and math.abs(gapMove) >= minGapAtr * chartAtr))
+
+
+// ---------- drawing, on the last bar only
+var array<line>  dl = array.new<line>()
+var array<label> dlb = array.new<label>()
+var array<box>   dbx = array.new<box>()
+if barstate.islast
+    for x in dbx
+        box.delete(x)
+    dbx.clear()
+    for x in dl
+        line.delete(x)
+    for x in dlb
+        label.delete(x)
+    dl.clear()
+    dlb.clear()
+    string gapName = gapLow ? "Gap low" : "Gap high"
+    string gapNote = pivotReady ? syminfo.ticker + "  ·  " + gapName + "  " + f_px(pivotPrice) + "\nExtreme set on the 15m bar starting " + f_when(pivotAt) + "\nConfirmed on the 15m close at " + f_when(pivotClose) : ""
+    bool joinedPivot = false
+    if nativeOn and cP.size() > 0
+        for [i, p] in cP
+            color c = color.new(cS.get(i) > 0 ? cUp : cDn, cA.get(i))
+            int t0 = cT.get(i)
+            // a line that starts on the last bar uses bar indexes: its far end would be a time past the last bar
+            if na(t0) or t0 >= time
+                dl.push(line.new(bar_index, p, bar_index + 1, p, xloc.bar_index, extend.right, c, line.style_solid, cW.get(i)))
+            else
+                dl.push(line.new(t0, p, time, p, xloc.bar_time, extend.right, c, line.style_solid, cW.get(i)))
+            // the open part of the gap behind a pool
+            if not na(cG.get(i))
+                int bx = na(t0) or t0 >= time ? time[1] : t0
+                dbx.push(box.new(bx, math.max(p, cG.get(i)), time, math.min(p, cG.get(i)), xloc = xloc.bar_time, extend = extend.right, border_color = color.new(c, 100), bgcolor = color.new(c, 88)))
+            bool samePivot = pivotReady and cS.get(i) == (gapLow ? -1 : 1) and math.round_to_mintick(p) == math.round_to_mintick(pivotPrice)
+            joinedPivot := joinedPivot or samePivot
+            if showLab
+                string tx = cX.get(i) + (samePivot ? " · " + gapName : "") + (showPriceInLabel ? " " + f_px(p) : "")
+                dlb.push(label.new(bar_index + floatingLabelOffset, p, tx, xloc.bar_index, color = color.new(#2e2e2e, 20), textcolor = c, style = label.style_label_left, size = getSize(labelTextSize), tooltip = samePivot ? gapNote : ""))
+    if pivotReady and not joinedPivot
+        color ink = color.new(gapLow ? cDn : cUp, 12)
+        if pivotAt >= time
+            dl.push(line.new(bar_index, pivotPrice, bar_index + 1, pivotPrice, xloc.bar_index, extend.right, ink))
+        else
+            dl.push(line.new(pivotAt, pivotPrice, time, pivotPrice, xloc.bar_time, extend.right, ink))
+        if showLab
+            string tx = gapName + (showPriceInLabel ? "  " + f_px(pivotPrice) : "")
+            dlb.push(label.new(bar_index + floatingLabelOffset, pivotPrice, tx, xloc.bar_index, color = color.new(chart.bg_color, 10), textcolor = ink, style = label.style_label_left, size = getSize(labelTextSize), tooltip = gapNote))
+    // taken pools: the most recent few each side, from where the line started to the bar that took it
+    if nativeOn and tookN > 0 and gdP.size() > 0
+        int nLo = 0
+        int nHi = 0
+        for g = gdP.size() - 1 to 0
+            bool isLo = gdS.get(g) < 0
+            if (isLo ? nLo : nHi) < tookN
+                if isLo
+                    nLo += 1
+                else
+                    nHi += 1
+                if gdA.get(g) < gdB.get(g)
+                    dl.push(line.new(gdA.get(g), gdP.get(g), gdB.get(g), gdP.get(g), xloc.bar_time, extend.none, color.new(isLo ? cDn : cUp, 70), line.style_solid, 1))
+
+// Project active source levels in the right margin. Historical sweep guides use a separate frozen price.
+f_equivalent(float v, float rate) =>
+    float price = v > 0 and rate > 0 ? math.round_to_mintick(onFund ? (v - (archive ? adjustment : 0.0)) / rate : v * rate) : na
+    price > 0 ? price : na
+
+f_project(float v) =>
+    f_equivalent(v, ratio)
+
+f_rateLabel() =>
+    (held ? "Held  ·  " : "") + (archive ? str.substring(selected, str.pos(selected, ":") + 1) : futureName) + " / " + fundName + "  " + str.tostring(ratio, "0.000000####") + "  ·  " + f_when(pairAt)
+
+// Group only exact chart-tick matches. Keep the source's side, 4H label,
+// line thickness and gap even if the chart has moved through the estimate.
+f_projectRows(string payload, float spacing) =>
+    array<float> levels = array.new_float()
+    array<int> widths = array.new_int()
+    array<int> sides = array.new_int()
+    array<int> fades = array.new_int()
+    array<string> tags = array.new_string()
+    array<string> notes = array.new_string()
+    int x = bar_index + (nativeOn ? crossOffset : floatingLabelOffset)
+    string origin = onFund ? futureKey + (useAdjusted ? " · B-ADJ on" : " · B-ADJ off") : fundKey + (bitcoinPair ? " · Bitcoin feed" : " · Regular session")
+    if archive
+        origin += " · " + selected + " · Offset " + str.tostring(adjustment, "0.00")
+    string timing = "\n\n" + f_rateLabel() + "\nOnly " + peerName + " can sweep this pool."
+    if str.length(payload) > 0
+        for row in str.split(payload, "~")
+            array<string> cell = str.split(row, "|")
+            if cell.size() == 6
+                float src = str.tonumber(cell.get(0))
+                int side = int(str.tonumber(cell.get(1)))
+                string name = cell.get(2)
+                int fade = int(str.tonumber(cell.get(3)))
+                int w = int(str.tonumber(cell.get(4)))
+                float gap = cell.get(5) == "_" ? float(na) : str.tonumber(cell.get(5))
+                float y = f_project(src)
+                if not na(y)
+                    string original = str.tostring(src, "0.00########")
+                    string txt = name + (sourcePx ? "  " + original : "")
+                    string tip = origin + "  " + name + "  " + original
+                    if archive
+                        tip += "\nContract equivalent  " + str.tostring(src - adjustment, "0.00")
+                    tip += "\n" + syminfo.ticker + " equivalent  " + f_px(y)
+                    tip += side > 0 ? "\nHigh-side pool" : "\nLow-side pool"
+                    if not na(gap) and not na(f_project(gap))
+                        float other = f_project(gap)
+                        tip += "\nGap edge  " + str.tostring(gap, "0.00########") + " → " + f_px(other)
+                        if other != y
+                            color tint = side > 0 ? mappedUp : mappedDn
+                            dbx.push(box.new(bar_index, math.max(other, y), bar_index + 1, math.min(other, y), extend = extend.right, border_color = na, bgcolor = color.new(tint, 91)))
+                    int same = -1
+                    for [k, level] in levels
+                        if level == y and sides.get(k) == side
+                            same := k
+                            break
+                    if same >= 0
+                        tags.set(same, tags.get(same) + " / " + txt)
+                        notes.set(same, notes.get(same) + "\n\n" + tip)
+                        widths.set(same, math.max(widths.get(same), w))
+                        fades.set(same, math.min(fades.get(same), fade))
+                    else
+                        levels.push(y)
+                        widths.push(w)
+                        sides.push(side)
+                        fades.push(fade)
+                        tags.push(txt)
+                        notes.push(tip)
+    // Stagger close neighbors horizontally. Never change their price.
+    int count = levels.size()
+    if count > 0
+        float prev = na
+        int lane = 0
+        for i in levels.sort_indices(order.ascending)
+            float p = levels.get(i)
+            lane := not na(prev) and p - prev < spacing ? 1 - lane : 0
+            prev := p
+            color ink = sides.get(i) > 0 ? mappedUp : mappedDn
+            color stroke = color.new(ink, fades.get(i))
+            dl.push(line.new(bar_index, p, bar_index + 1, p, xloc.bar_index, extend.right, stroke, line.style_dashed, widths.get(i)))
+            if showLab
+                string labelText = peerName + " " + tags.get(i)
+                dlb.push(label.new(x + lane * 12, p, labelText, style = label.style_label_left, color = color.new(chart.bg_color, 10), textcolor = color.new(ink, math.min(25, fades.get(i))), size = getSize(labelTextSize), tooltip = notes.get(i) + timing))
+    count
+
+// Chart gap guides begin at the last close before the break. Mapped guides
+// project only active source gaps and only with the same rate as the pools.
+f_drawGap(float src, int start, int finish, bool mapped) =>
+    float p = mapped ? f_project(src) : src
+    bool complete = not na(finish)
+    if not na(p)
+        color ink = color.new(fillInk, complete ? 40 : 4)
+        if mapped
+            dl.push(line.new(bar_index, p, bar_index + 1, p, xloc.bar_index, extend.right, ink, line.style_dashed, 1))
+        else
+            dl.push(line.new(start, p, complete ? finish : time, p, xloc.bar_time, complete ? extend.none : extend.right, ink, line.style_solid, 1))
+        if showLab
+            string priceText = mapped ? str.tostring(src, "0.00########") : f_px(src)
+            string tag = (mapped ? peerName + " " : "") + (complete ? "Gap filled" : "Gap fill")
+            if mapped ? sourcePx : showPriceInLabel
+                tag += "  " + priceText
+            string note = (mapped ? peerName : syminfo.ticker) + "  ·  Prior session close  " + priceText
+            if mapped
+                note += "\n" + syminfo.ticker + " equivalent  " + f_px(p) + "\n" + f_rateLabel()
+                note += "\nOnly a touch on " + peerName + " fills this gap."
+            else
+                note += "\nPrior closing bar  " + f_when(start)
+                note += complete ? "\nFirst touch on the bar starting " + f_when(finish) : "\nOpen until a candle reaches this price."
+            note += "\nGap reference only. Excluded from pool rankings and sweep alerts."
+            int offsetBars = mapped and nativeOn ? crossOffset : floatingLabelOffset
+            if complete
+                dlb.push(label.new(start, p, tag, xloc.bar_time, color = color.new(chart.bg_color, 10), textcolor = color.new(fillInk, 15), style = label.style_label_left, size = getSize(labelTextSize), tooltip = note))
+            else
+                dlb.push(label.new(bar_index + offsetBars, p, tag, xloc.bar_index, color = color.new(chart.bg_color, 10), textcolor = ink, style = label.style_label_left, size = getSize(labelTextSize), tooltip = note))
+    0
+
+if barstate.islast
+    if ownGaps
+        for [i, p] in filled
+            f_drawGap(p, filledStarts.get(i), filledEnds.get(i), false)
+        f_drawGap(fillAbove, fillAboveAt, na, false)
+        f_drawGap(fillBelow, fillBelowAt, na, false)
+    if ready and fillMode == "Both markets"
+        f_drawGap(peerFillAbove, na, na, true)
+        if f_project(peerFillBelow) != f_project(peerFillAbove) or na(peerFillAbove)
+            f_drawGap(peerFillBelow, na, na, true)
+
+// Only changes in the other market's event stream can fire an alert.
+// On a closed host the latest event is delivered on the next host update.
+f_changed(string row, string previous) =>
+    bool changed = mapOn and peerState == 1 and peerState[1] == 1 and not na(row) and row != "_" and not na(previous) and row != previous
+    if changed and archive
+        int when = int(str.tonumber(str.split(row, "|").first()))
+        changed := not na(when) and when >= time and when < time_close
+    changed and (not archive or barstate.isconfirmed)
+
+bool swingTaken = f_changed(swingRow, swingRow[1])
+bool dayTaken = f_changed(dayRow, dayRow[1])
+bool weekTaken = f_changed(weekRow, weekRow[1])
+bool monthTaken = f_changed(monthRow, monthRow[1])
+alertcondition(dayTaken or weekTaken or monthTaken, "Other market · D/W/M sweep", "The paired market swept a daily, weekly or monthly level. See the {{ticker}} chart.")
+alertcondition(dayTaken, "Other market · Daily sweep", "The other market swept daily liquidity. Check {{ticker}}.")
+alertcondition(weekTaken, "Other market · Weekly sweep", "The other market swept weekly liquidity. Check {{ticker}}.")
+alertcondition(monthTaken, "Other market · Monthly sweep", "The other market swept monthly liquidity. Check {{ticker}}.")
+alertcondition(swingTaken, "Other market · Swing sweep", "The other market swept an hourly swing pool or daily leg. Check {{ticker}}.")
+
+// Sweep labels and their reclaims are independent of the active level display.
+// Only the actual 5m source bar can create an event. The chart supplies x/y.
+type SweepMark
+    int start
+    int guideStart
+    int sessionKey
+    int stamp
+    int side
+    float value
+    string tf
+    float edge
+    float mapped
+    int pricedAt
+    float wick
+    int returned = na
+    int confirmedAt = na
+    float exitPrice = na
+    float arrowY = na
+
+var array<SweepMark> marks = array.new<SweepMark>()
+bool watch = mapOn and showHtf and sweepMode != "Off" and tookN > 0
+const int FIVE = 300000
+float markPad = math.max(syminfo.mintick * 5, nz(ta.atr(14), high - low) * 0.35)
+int clockEnd = barstate.isconfirmed ? time_close : math.min(timenow, time_close)
+
+f_basis(int stamp) =>
+    int bt = na
+    float br = na
+    array<float> values = array.new_float()
+    int i = rateTimes.size() - 1
+    while i >= 0
+        int t = rateTimes.get(i)
+        int ageMs = stamp - t
+        if ageMs >= 0
+            if na(bt)
+                bool carry = not bitcoinPair and keepRate and rateFinals.get(i) and ageMs < 345600000 and math.floor(stamp / 86400000) > math.floor(t / 86400000) and hour(stamp, NY) * 60 + minute(stamp, NY) < 585
+                if ageMs >= 900000 and not carry
+                    break
+                bt := t
+            if bitcoinPair ? bt - t != values.size() * 900000 : math.floor(bt / 86400000) != math.floor(t / 86400000)
+                break
+            values.push(rateValues.get(i))
+            if not smoothRate or values.size() == 3
+                break
+        i -= 1
+    if values.size() > 0
+        br := smoothRate ? values.median() : values.first()
+    [bt, br]
+
+// For a sub-5m chart the start of the source interval can be a few
+// chart bars back. Never substitute a later ETF opening for a closed session.
+f_markBreak(string row, string tf, int stamp, int tradingDay, int back) =>
+    array<string> parts = str.split(row, "|")
+    if parts.size() >= 2 and int(str.tonumber(parts.first())) == stamp
+        for [j, leg] in str.split(parts.get(1), " / ")
+            array<string> fields = str.split(leg, " ")
+            int sd = fields.first() == "low" ? -1 : 1
+            float src = str.tonumber(fields.last())
+            float edge = parts.size() > j + 2 and parts.get(j + 2) != "_" ? str.tonumber(parts.get(j + 2)) : float(na)
+            if not na(src) and (sweepMode != "Gap only" or not na(edge))
+                bool merged = false
+                int sameSide = 0
+                int first = na
+                for [k, m] in marks
+                    if m.side == sd
+                        if na(first)
+                            first := k
+                        sameSide += 1
+                        if m.stamp == stamp and m.value == src
+                            m.tf += "/" + tf
+                            merged := true
+                if not merged
+                    if sameSide >= tookN
+                        marks.remove(first)
+                    [bt, br] = f_basis(stamp)
+                    float y = not na(br) ? f_equivalent(src, br) : na
+                    float wick = sd < 0 ? low[back] : high[back]
+                    int guide = nz(time[back + 6], nz(time[back + 1], time[back]))
+                    marks.push(SweepMark.new(time[back], guide, tradingDay, stamp, sd, src, tf, edge, y, bt, wick))
+    0
+
+// Only publish the three fresh break rows. The full active book stays
+// on the original chart timeframe and never passes through the 5m arrays.
+f_fiveEvents() =>
+    [_, _, _, _, _, _, _, _, _, _, _, _, _, dy, wk, mo] = f_chain(true, true)
+    string events = ""
+    if dy != dy[1] or wk != wk[1] or mo != mo[1]
+        events := dy + "~" + wk + "~" + mo
+    [time, time_close, close, time_tradingday, events]
+
+f_observe(int stamp, int endAt, float price, int tradingDay, string events) =>
+    bool bull = false
+    bool bear = false
+    // The close belongs to (open, close], including an exact right boundary.
+    // Re-evaluate the whole current host bar after each realtime rollback.
+    // A wick can mark a sweep. A reclaim requires a finished source bar.
+    if not na(stamp) and endAt > time and endAt <= clockEnd and not na(price) and endAt - stamp == FIVE
+        if not na(events) and str.length(events) > 0
+            int back = 0
+            while back < 300 and back < bar_index and time[back] > stamp
+                back += 1
+            if time[back] <= stamp and time_close[back] > stamp
+                array<string> rows = str.split(events, "~")
+                if rows.size() == 3
+                    f_markBreak(rows.first(), "D", stamp, tradingDay, back)
+                    f_markBreak(rows.get(1), "W", stamp, tradingDay, back)
+                    f_markBreak(rows.last(), "M", stamp, tradingDay, back)
+        if reclaimBars > 0
+            for m in marks
+                int elapsed = stamp - m.stamp
+                if na(m.returned) and m.sessionKey == tradingDay and elapsed >= 0 and elapsed <= FIVE * reclaimBars
+                    if m.side < 0 ? price > m.value : price < m.value
+                        m.returned := time
+                        m.confirmedAt := endAt
+                        m.exitPrice := price
+                        m.arrowY := m.side < 0 ? low - markPad * 0.45 : high + markPad * 0.45
+                        bull := bull or m.side < 0
+                        bear := bear or m.side > 0
+    [bull, bear]
+
+bool reclaimedLow = false
+bool reclaimedHigh = false
+if watch
+    if archive
+        if barstate.isconfirmed and archiveOK and pairedOK
+            for tick in ticks
+                [bull, bear] = f_observe(tick.start, tick.finish, tick.px, tick.day, tick.major)
+                reclaimedLow := reclaimedLow or bull
+                reclaimedHigh := reclaimedHigh or bear
+    else if timeframe.in_seconds() > 300
+        [starts, ends, prices, sessions, hits] = request.security_lower_tf(peerId, "5", f_fiveEvents(), ignore_invalid_symbol = true, ignore_invalid_timeframe = true, calc_bars_count = 16000)
+        if peerState == 1 and not na(starts)
+            for [i, stamp] in starts
+                [bull, bear] = f_observe(stamp, ends.get(i), prices.get(i), sessions.get(i), hits.get(i))
+                reclaimedLow := reclaimedLow or bull
+                reclaimedHigh := reclaimedHigh or bear
+    else if timeframe.in_seconds() == 300
+        if peerState == 1
+            [bull, bear] = f_observe(peerOpen, peerEnd, peerClose, peerTradingDay, dayTaken or weekTaken or monthTaken ? majorRows : "")
+            reclaimedLow := bull
+            reclaimedHigh := bear
+    else
+        [stamp, endAt, price, tradingDay, events] = request.security(peerId, "5", f_fiveEvents(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true, calc_bars_count = 16000)
+        if peerState == 1
+            [bull, bear] = f_observe(stamp, endAt, price, tradingDay, events)
+            reclaimedLow := bull
+            reclaimedHigh := bear
+
+alertcondition(reclaimedLow or reclaimedHigh, "Other market · D/W/M reclaim", "A 5-minute close in the other market reclaimed a swept level. Check the sweep details on {{ticker}}.")
+
+// The label and its line share one y coordinate. Guides are frozen before
+// the break. Never draw a horizontal estimate without a synchronous rate.
+if barstate.islast and watch
+    array<int> arrowKeys = array.new_int()
+    array<label> arrows = array.new<label>()
+    array<string> returns = array.new_string()
+    for m in marks
+        bool isLow = m.side < 0
+        color ink = isLow ? mappedDn : mappedUp
+        string srcText = str.tostring(m.value, "0.00########")
+        string identity = peerName + " " + m.tf + (isLow ? " low " : " high ") + srcText
+        string tip = identity + "\nSwept in the 5m candle starting " + f_when(m.stamp)
+        if not na(m.edge)
+            tip += "\nOpen gap to " + str.tostring(m.edge, "0.00########") + " before the sweep"
+        if not na(m.mapped)
+            tip += "\n" + syminfo.ticker + " estimate  " + f_px(m.mapped) + "\nRate from " + f_when(m.pricedAt)
+            dl.push(line.new(m.guideStart, m.mapped, m.start, m.mapped, xloc.bar_time, extend.none, color.new(ink, 10), line.style_dashed, 2))
+        else
+            tip += "\nNo matched pre-sweep price. The label marks the candle wick only."
+        if not na(m.confirmedAt)
+            tip += "\nReclaimed on the 5m close at " + f_when(m.confirmedAt)
+        if showLab
+            string tag = peerName + " " + m.tf + (na(m.edge) ? "" : " + GAP") + (sourcePx ? "  " + srcText : "")
+            if na(m.mapped)
+                tag += "  unmapped"
+            int tx = na(m.mapped) ? m.start : m.guideStart
+            dlb.push(label.new(tx, nz(m.mapped, m.wick), tag, xloc = xloc.bar_time, style = label.style_label_right, size = getSize(labelTextSize), color = chart.bg_color, textcolor = ink, tooltip = tip))
+        if showReclaimTriangles and not na(m.returned)
+            string result = identity + "\nClosed back " + (isLow ? "above" : "below") + " at " + str.tostring(m.exitPrice, "0.00########") + "\nConfirmed on the 5m close at " + f_when(m.confirmedAt)
+            int idx = arrowKeys.indexof(m.returned * m.side)
+            if idx < 0
+                arrowKeys.push(m.returned * m.side)
+                returns.push(result)
+                label arrow = label.new(m.returned, m.arrowY, "", xloc = xloc.bar_time, style = isLow ? label.style_triangleup : label.style_triangledown, size = size.tiny, color = isLow ? mappedUp : mappedDn, tooltip = result)
+                arrows.push(arrow)
+                dlb.push(arrow)
+            else
+                returns.set(idx, returns.get(idx) + "\n\n" + result)
+                label.set_tooltip(arrows.get(idx), returns.get(idx))
+
+f_list(string heading, string book, color ink, table panel, int column) =>
+    table.cell(panel, column, 0, heading, text_color = ink, bgcolor = #162235, text_size = size.small)
+    table.cell(panel, column, 1, str.replace_all(book, "\n", "    \n"), text_halign = text.align_left, text_color = chart.fg_color, bgcolor = color.new(chart.bg_color, 5), text_size = size.small)
+
+var table auditPanel = table.new(position.middle_right, 2, 2, frame_color = #445368, frame_width = 1)
+if barstate.islast and checkLevels and mapOn and peerState == 1
+    string here = ""
+    string there = ""
+    for [i, price] in cP
+        here += (cS.get(i) == 1 ? "↑ " : "↓ ") + cX.get(i) + "  " + str.tostring(price, "0.00########") + "\n"
+    if str.length(peerRows) > 0
+        for row in str.split(peerRows, "~")
+            array<string> fields = str.split(row, "|")
+            if fields.size() == 6
+                float src = str.tonumber(fields.get(0))
+                there += (fields.get(1) == "1" ? "↑ " : "↓ ") + fields.get(2) + "  " + str.tostring(src, "0.00########") + (ready and not na(f_project(src)) ? " → " + f_px(f_project(src)) : "") + "\n"
+    f_list(syminfo.ticker, here, #E0E7F0, auditPanel, 0)
+    f_list(peerName + (ready ? " → " + syminfo.ticker : ""), there, #80E5D2, auditPanel, 1)
+
+float lineSpace = math.max(syminfo.mintick * 4, math.min(nz(ta.atr(14), high - low) * 0.5, nz(chartAtr, high - low) * 0.05))
+var table stateBox = table.new(position.bottom_right, 1, 1)
+if barstate.islast
+    int total = ready ? f_projectRows(peerRows, lineSpace) : 0
+    string msg = ""
+    if not onL
+        msg := "Use standard candles up to 1D"
+    else if compareOn
+        if not forPair
+            msg := customPair ? "Open the selected pair · Check custom symbols" : mainId == BTC_MAIN ? "BTC1! comparison · Choose BTCUSD, BTCUSDT or NASDAQ:IBIT" : "Use a supported ETF, BTCUSD, BTCUSDT or 1! future"
+        else if archive and (not archiveOK or not pairedOK)
+            msg := not session.ismarket ? "Use regular-session " + fundName + " for dated replay" : archiveReason
+        else if na(peerEnd)
+            msg := onFund and useAdjusted ? "No adjusted " + peerName + " history · Check the replay date and B-ADJ" : "No " + peerName + " history · Check the replay date and feed"
+        else if peerState < 0
+            msg := bitcoinPair ? "Check BTCUSD or BTCUSDT feed and CME:BTC1!" : "Check the pair · Use a USD ETF and its 1! future"
+        else if peerState == 0
+            msg := "Waiting for " + peerName + " daily ranges"
+        else if archive and na(pairAt) and localMinute >= 570 and localMinute < 585
+            msg := str.substring(selected, str.pos(selected, ":") + 1) + " · Waiting for 09:45 ET " + fundName + " close"
+        else if na(pairAt) or pairAt > asOf or na(ratio) or ratio <= 0
+            string missing = na(cashStamp) and na(futureStamp) ? futureName + " and " + fundName : na(cashStamp) ? fundName : na(futureStamp) ? futureName : ""
+            msg := missing != "" ? "No " + missing + (bitcoinPair ? " 15m closes · Check feed and replay history" : " 15m closes in ETF hours · Check replay history") : "No synchronized 15m close · " + futureName + " / " + fundName
+        else if expired
+            msg := "Mapping paused · Last match " + f_when(pairAt)
+        else if stale
+            msg := bitcoinPair ? "Paused · No fresh BTC1! / " + fundName + " 15m match · " + f_when(pairAt) : "Mapping paused · Waiting for a fresh pair · Last match " + f_when(pairAt)
+        else if held and not keepRate
+            msg := "Mapped pools hidden · Last match " + f_when(pairAt)
+        else if ready
+            if held or showRate
+                msg := f_rateLabel()
+            if total == 0
+                msg += (msg == "" ? "" : "\n") + "No active " + peerName + " pools"
+    table.cell(stateBox, 0, 0, msg, text_size = size.small, text_color = held or not ready ? #DEAA51 : chart.fg_color, bgcolor = msg == "" ? na : color.new(chart.bg_color, 12))
+
+// End of Cross-Market Liquidity Levels & Sweeps

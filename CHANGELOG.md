@@ -1,0 +1,20 @@
+# Changelog
+
+## 1.0 (2026-12-27)
+
+First public release by SpinTrades under the Mozilla Public License 2.0.
+
+[TradingView listing](https://www.tradingview.com/script/ze4M6eSX-Cross-Market-Liquidity-Levels-Sweeps-ES-SPY-NQ-QQQ/) · [Source at tv-CrossLIQ-v1.0](https://github.com/345-strategies/cross-market-liquidity/blob/tv-CrossLIQ-v1.0/Cross_Market_Liquidity.pine)
+
+- Map levels in either direction for [41 futures and ETF pairs](PAIRS.md), plus Bitcoin spot feeds and CME Bitcoin futures.
+- Track hourly swings and daily, weekly and monthly extremes independently on both markets. Only the originating market can sweep its own level.
+- Convert active levels using matching 15-minute closes. Keep a swept level’s guide at its historical estimate.
+- Mark five-minute reclaims with optional triangles, enabled by default. Six alert conditions cover paired sweeps and reclaims.
+- Show opening gap fills and confirmed session highs or lows while a gap remains open.
+- Verify dated futures contracts in eligible historical replays on SPY, QQQ, IWM and DIA.
+
+The TradingView source and `Cross_Market_Liquidity.pine` share the same SHA-256 digest after restoring normal spaces and LF line endings in the displayed code.
+
+```text
+e43a03f9be7dfe64b89741d72d3365e456d6cc9ff3e7735c800fed81854483c8
+```

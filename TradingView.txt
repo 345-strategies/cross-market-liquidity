@@ -1,0 +1,56 @@
+[b]WHAT THIS IS[/b]
+
+Cross LIQ maps potential liquidity levels between futures and ETFs in both directions. It works with 41 pairs, including ES/SPY, NQ/QQQ, RTY/IWM, gold (GC/GLD) and crude oil (CL/USO), plus Bitcoin spot and futures.
+
+[b]If you trade SPY,[/b] an overnight ES high or low can be invisible on your regular-hours chart.
+
+[b]If you trade ES,[/b] SPY’s regular-session high or low can fall inside a much wider futures range. What stands out on SPY might look like an ordinary candle on ES.
+
+Cross LIQ shows you where the other market’s levels fall on your chart and whether that market has swept or reclaimed them.
+
+[b]Supported markets[/b]
+The script automatically loads one pair at a time. Use the continuous front contract on the futures side (e.g., ES1!).
+
+• [b]U.S. indices[/b]  ES/SPY, NQ/QQQ, YM/DIA, RTY/IWM, EMD/MDY, SMC/IJR, RS1/IWB
+• [b]Metals[/b]  GC/GLD, SI/SLV, HG/CPER, PL/PPLT, PA/PALL
+• [b]Energy[/b]  CL/USO, BZ/BNO, NG/UNG, RB/UGA
+• [b]Digital assets[/b]  BTC/IBIT, ETH/ETHA
+• [b]Volatility[/b]  VX/VIXY
+• [b]Currencies[/b]  DX/UUP, 6E/FXE, 6J/FXY, 6B/FXB, 6A/FXA, 6C/FXC, 6S/FXF
+• [b]Agriculture[/b]  ZC/CORN, ZW/WEAT, ZS/SOYB, SB/CANE
+• [b]S&P sectors[/b]  XAB/XLB, XAZ/XLC, XAE/XLE, XAF/XLF, XAI/XLI, XAK/XLK, XAP/XLP, XAR/XLRE, XAU/XLU, XAV/XLV, XAY/XLY
+
+[b]Bitcoin spot.[/b] BTCUSD and BTCUSDT charts use prices from the exchange you’re viewing and pair with CME:BTC1!. On BTC1!, you can switch the comparison from IBIT to your spot feed.
+
+[b]WHAT IT DOES[/b]
+
+On the SPY chart above, ES swept two levels formed outside SPY’s regular hours. The arrows point to the bars where ES closed back across those levels.
+
+• [b]Solid lines[/b] show levels from the chart symbol. A faded line ends where that market broke the level.
+• [b]Dashed lines[/b] show the other market’s levels. The label gives the original price. The line sits at its estimated equivalent on this chart. Hover over the label to see both prices.
+• [b]Reclaim triangles[/b] mark a five-minute close back above a swept low (teal ▲) or below a swept high (pink ▼) in the other market. Reclaim triangles are not trade signals.
+• [b]Gap low and Gap high[/b] mark the chart symbol’s confirmed low after a gap up or high after a gap down. The gold [b]Gap fill[/b] line marks the previous close. A [b]+ GAP[/b] tag means a liquidity level borders an open gap.
+• [b]NEXT and THEN[/b] rank levels by distance on the side that broke the prior four-hour range. They appear on charts below four hours when just one side has broken.
+
+[b]HOW IT WORKS[/b]
+
+[b]Finding levels[/b]
+Cross LIQ infers liquidity from price action. It cannot see resting orders. It confirms hourly swings with two completed bars on each side, groups nearby swings using the previous day’s average true range (ATR), and tracks daily runs and unbroken daily, weekly and monthly extremes. D, W and M identify the timeframe. An x3 means three points were grouped together.
+
+[b]Mapping prices[/b]
+The default ratio divides the futures close by the ETF or spot close at the latest shared 15-minute timestamp. Divide ES levels by that ratio to map them onto SPY. Multiply SPY levels by it to map them onto ES. Active estimates can move. Sweep guides use a rate from before the sweep bar. In older adjusted index replays, the script accounts for the verified contract adjustment before mapping.
+
+[b]Sweeps and reclaims[/b]
+Only ES can sweep an ES level. If SPY crosses the dashed line while ES holds its low, that ES level stays active. An exact touch also leaves it active. Once ES trades below the low, even by one tick, the level is swept. A five-minute ES close back above it marks a reclaim. The same rule works in reverse for highs.
+
+By default, the sweep candle and the next three five-minute intervals in the same trading day qualify. The triangle appears on the chart candle containing the confirming close. Hover for the source time. You can hide triangles without disabling reclaim alerts.
+
+[b]Opening gaps[/b]
+After a gap up, [b]Gap low[/b] appears once a later 15-minute candle closes above the high of the candle that set the session low. A lower low clears the line and requires fresh confirmation. Gap downs work in reverse. A fill or a new session clears the level. The default minimum gap is 10% of daily ATR.
+
+[b]Setup and timing[/b]
+For the example above, use a 30-minute SPY chart with standard candles, regular hours and dividend adjustment off. Use electronic hours on ES1! and match its B-ADJ setting in Cross LIQ. Leave some room to the right for labels.
+
+A confirmed line can extend back to the candle that formed it. A short sweep guide can start up to six bars before the event. Developing bars can change. Missing intraday data, different sessions and futures rolls can affect estimates. Contract verification can delay replay updates. The rate can remain one close behind while paused. Check its timestamp.
+
+For charting and study only. Not financial advice.
