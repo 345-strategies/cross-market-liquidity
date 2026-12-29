@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // © SpinTrades
 //
-// Cross-Market Liquidity Levels & Sweeps | Release 1.1
+// Cross-Market Liquidity Levels & Sweeps | Release 1.2
 // A price-action model of potential liquidity across two markets.
 // The script infers levels from candles. It has no order book data.
 //
@@ -252,6 +252,8 @@ LQN = 12
 LQK = 2
 LQCAP = 60
 f_liq(bool on) =>
+    // Paired rows use the chart margin. Only this chart needs wick times.
+    bool remote = ticker.standard(syminfo.tickerid) != mainId
     var array<float> loP = array.new_float()
     var array<int>   loT = array.new_int()
     var array<int>   loM = array.new_int()
@@ -292,10 +294,10 @@ f_liq(bool on) =>
     var array<float> gdM = array.new_float()
     var int   finKey = na
     var float lastC = na
-    var array<float> oLp = array.new_float(LQN, na)
-    var array<int>   oLc = array.new_int(LQN, na)
-    var array<float> oHp = array.new_float(LQN, na)
-    var array<int>   oHc = array.new_int(LQN, na)
+    var array<float> oLp = array.new_float()
+    var array<int> oLc = array.new_int()
+    var array<float> oHp = array.new_float()
+    var array<int> oHc = array.new_int()
     float pH = high[1]
     float pL = low[1]
     float pC = close[1]
@@ -398,15 +400,17 @@ f_liq(bool on) =>
                 tags.remove(ix)
             array<float> outPrices = lower ? oLp : oHp
             array<int> outCodes = lower ? oLc : oHc
-            outPrices.fill(na)
-            outCodes.fill(na)
+            outPrices.clear()
+            outCodes.clear()
             if points.size() > 0
                 array<int> od = points.sort_indices(lower ? order.descending : order.ascending)
                 int n = 0
                 for i in od
                     if lower ? points.get(i) <= pC : points.get(i) >= pC
-                        outPrices.set(n, points.get(i))
-                        outCodes.set(n, stamps.get(i) + tags.get(i))
+                        outPrices.push(points.get(i))
+                        // Only native lines need their original timestamp. Preserve
+                        // the stack ID and pivot flag on both markets.
+                        outCodes.push((remote ? 0 : stamps.get(i)) + tags.get(i))
                         n += 1
                         if n == LQN
                             break
@@ -464,7 +468,7 @@ f_liq(bool on) =>
                 gdM.shift()
     // The hour request returns one string. A prefix preserves empty columns.
     // Values stay in source prices. Timestamp codes retain their low digits.
-    array.from("x" + oLp.join(","), "x" + oLc.join(","), "x" + oHp.join(","), "x" + oHc.join(","), "x" + sLo.join(","), "x" + sLoT.join(","), "x" + sHi.join(","), "x" + sHiT.join(","), "x" + guC.join(","), "x" + guM.join(","), "x" + gdC.join(","), "x" + gdM.join(",")).join("|")
+    array.from("x" + oLp.join(","), "x" + oLc.join(","), "x" + oHp.join(","), "x" + oHc.join(","), "x" + sLo.join(","), remote ? "x" : "x" + sLoT.join(","), "x" + sHi.join(","), remote ? "x" : "x" + sHiT.join(","), "x" + guC.join(","), "x" + guM.join(","), "x" + gdC.join(","), "x" + gdM.join(",")).join("|")
 
 // Decode only a changed hourly snapshot. Keep collections local to the chain.
 f_floats(array<float> dst, string data) =>
@@ -773,7 +777,7 @@ f_drung(array<float> P, array<int> T, bool isLow, float lqLo, float lqHi, bool r
             if isLow ? v <= lqLo : v >= lqHi
                 int ix = kp.indexof(v)
                 rp.push(v)
-                ro.push(ix >= 0 ? kt.get(ix) : f_org(v, T.get(i), isLow))
+                ro.push(T.size() == 0 ? 0 : ix >= 0 ? kt.get(ix) : f_org(v, T.get(i), isLow))
             i -= 1
         kp := rp
         kt := ro
@@ -1108,7 +1112,10 @@ f_chain(bool remote, bool eventsOnly, bool indexReplay = false, float shift = 0.
                             hdS.push(side)
         // Historical dated bars still update every pool, gap and sweep.
         // Only the visible end of replay needs the ranked labels.
-        if showBook
+        // The paired feed can extend past the replay cursor. Use the host
+        // chart clock only to skip old labels, never to select prices.
+        int cursor = remote and not indexReplay ? request.security(syminfo.main_tickerid, timeframe.main_period, last_bar_time, gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, calc_bars_count = 16000) : na
+        if showBook and (not remote or indexReplay or (time >= cursor - 604800000 and time <= cursor + 86400000) or barstate.islast)
             // (6) each side: the nearest swing pool, the daily pools and the nearest weekly and monthly pool, nearest first.
             // Pools within one chain step of each other use the price of the highest timeframe, then the far end on ties. The nearest nShow are shown, then the
             // nearest weekly or monthly pool beyond them when none of those shown is one
@@ -1284,34 +1291,18 @@ f_peer(simple bool indexReplay = false, float shift = 0.0, float priorML = na, f
     bool validType = str.endswith(otherId, "1!") ? syminfo.type == "futures" : bitcoinPair ? f_btcFeed(otherId) : f_fundType() and syminfo.currency == "USD"
     bool valid = (indexReplay ? syminfo.root == indexRoot and syminfo.mintick == indexTick : ticker.standard(syminfo.tickerid) == otherId) and validType
     int state = not valid ? -1 : na(atr) or atr <= 0 ? 0 : 1
-    var string payload = ""
-    var array<float> oldP = array.new_float()
-    var array<string> oldNames = array.new_string()
-    var array<int> oldSide = array.new_int()
-    var array<int> oldAlpha = array.new_int()
-    var array<float> oldGaps = array.new_float()
-    bool changed = p.size() != oldP.size()
-    if not changed
-        for [i, v] in p
-            if v != oldP.get(i) or names.get(i) != oldNames.get(i) or side.get(i) != oldSide.get(i) or alpha.get(i) != oldAlpha.get(i) or nz(gaps.get(i)) != nz(oldGaps.get(i))
-                changed := true
-                break
-    if state == 1 and changed
+    string payload = ""
+    if state == 1 and p.size() > 0
         array<string> rows = array.new_string()
         for [i, v] in p
             float edge = gaps.get(i)
             string gapText = na(edge) ? "_" : str.tostring(edge, "0.##########")
             rows.push(array.from(str.tostring(v, "0.##########"), str.tostring(side.get(i)), names.get(i), str.tostring(alpha.get(i)), str.tostring(thickness.get(i)), gapText).join("|"))
-        oldP := p
-        oldNames := names
-        oldSide := side
-        oldAlpha := alpha
-        oldGaps := gaps
         payload := rows.join("~")
     var string major = "_~_~_"
     if dy != dy[1] or wk != wk[1] or mo != mo[1]
         major := dy + "~" + wk + "~" + mo
-    [time, time_close, close + shift, state, state == 1 ? payload : "", sw, major, time_tradingday, gapUpPx, gapDownPx]
+    [time, time_close, close + shift, state, payload, sw, major, time_tradingday, gapUpPx, gapDownPx]
 
 // Price the active contract at the replay cursor, then compare it with
 // the adjusted 1! series using a completed bar. No expiry-day guesses or current-contract ID.
@@ -1656,30 +1647,36 @@ f_recentPairs(int cutoff) =>
     int stamp = na
     float rate = na
     bool finalCash = false
-    bool historicalMatch = sweepMode != "Off" and not na(c0) and not na(f0) and math.abs(c0) == math.abs(f0) and math.abs(c0) <= cutoff and (na(c0[1]) or c0 != c0[1])
+    bool aligned = not na(c0) and not na(f0) and math.abs(c0) == math.abs(f0) and math.abs(c0) <= cutoff
+    bool historicalMatch = sweepMode != "Off" and aligned and (na(c0[1]) or c0 != c0[1])
     if historicalMatch or barstate.islastconfirmedhistory or barstate.islast
-        array<int> ct = array.from(c0, c1, c2, c3)
-        array<int> ft = array.from(math.abs(f0), math.abs(f1), math.abs(f2), math.abs(f3))
-        array<float> cp = array.from(a0, a1, a2, a3)
-        array<float> fp = array.from(b0, b1, b2, b3)
-        array<float> samples = array.new_float()
-        for [i, ctSigned] in ct
-            int t = math.abs(ctSigned)
-            if not na(t) and t <= cutoff
-                int j = ft.indexof(t)
-                if j >= 0 and cp.get(i) > 0 and fp.get(j) > 0
-                    if not na(stamp) and (bitcoinPair ? stamp - t != samples.size() * 900000 : math.floor(t / 86400000) != math.floor(stamp / 86400000))
-                        break
-                    if na(stamp)
-                        stamp := t
-                        finalCash := not bitcoinPair and (ctSigned < 0 or hour(t, NY) * 60 + minute(t, NY) == lastMatchMinute)
-                    samples.push(fp.get(j) / cp.get(i))
-                    // An hourly replay step can supply just the final quarter-hour.
-                    // By default, reloading the preceding samples cannot move the rate.
-                    if not smoothRate or samples.size() == 3
-                        break
-        if samples.size() > 0
-            rate := smoothRate ? samples.median() : samples.first()
+        if aligned and not smoothRate and a0 > 0 and b0 > 0
+            stamp := math.abs(c0)
+            rate := b0 / a0
+            finalCash := not bitcoinPair and (c0 < 0 or hour(stamp, NY) * 60 + minute(stamp, NY) == lastMatchMinute)
+        else
+            array<int> ct = array.from(c0, c1, c2, c3)
+            array<int> ft = array.from(math.abs(f0), math.abs(f1), math.abs(f2), math.abs(f3))
+            array<float> cp = array.from(a0, a1, a2, a3)
+            array<float> fp = array.from(b0, b1, b2, b3)
+            array<float> samples = array.new_float()
+            for [i, ctSigned] in ct
+                int t = math.abs(ctSigned)
+                if not na(t) and t <= cutoff
+                    int j = ft.indexof(t)
+                    if j >= 0 and cp.get(i) > 0 and fp.get(j) > 0
+                        if not na(stamp) and (bitcoinPair ? stamp - t != samples.size() * 900000 : math.floor(t / 86400000) != math.floor(stamp / 86400000))
+                            break
+                        if na(stamp)
+                            stamp := t
+                            finalCash := not bitcoinPair and (ctSigned < 0 or hour(t, NY) * 60 + minute(t, NY) == lastMatchMinute)
+                        samples.push(fp.get(j) / cp.get(i))
+                        // An hourly replay step can supply just the final quarter-hour.
+                        // By default, reloading the preceding samples cannot move the rate.
+                        if not smoothRate or samples.size() == 3
+                            break
+            if samples.size() > 0
+                rate := smoothRate ? samples.median() : samples.first()
     [stamp, rate, finalCash, c0, f0, true]
 
 // Replay can deliver all futures intrabars while the ETF still shows its open.

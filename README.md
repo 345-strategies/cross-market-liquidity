@@ -107,7 +107,7 @@ The tests run sections of the released Pine source with PineTS and synthetic can
 
 ## Publication and license
 
-[TradingView.txt](TradingView.txt) contains the original listing description. [TradingView-1.1.txt](TradingView-1.1.txt) contains the published Bitcoin update in TradingView BBCode. The [changelog](CHANGELOG.md) links the release to its source tag.
+[TradingView.txt](TradingView.txt) contains the original listing description. The updates for [1.1](TradingView-1.1.txt) and [1.2](TradingView-1.2.txt) use TradingView BBCode. The [changelog](CHANGELOG.md) links each release to its source tag.
 
 Copyright © 2026 SpinTrades. Licensed under the [Mozilla Public License 2.0](LICENSE).
 

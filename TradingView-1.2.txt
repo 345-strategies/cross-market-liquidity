@@ -1,0 +1,3 @@
+[b]1.2 · Bitcoin memory fix and faster calculations[/b]
+
+Fixed a memory limit issue affecting Bitcoin charts. Improved calculation efficiency while preserving existing levels, settings, and alerts.

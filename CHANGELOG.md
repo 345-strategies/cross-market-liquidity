@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2 (2026-12-29)
+
+[Source at tv-CrossLIQ-v1.2](https://github.com/345-strategies/cross-market-liquidity/blob/tv-CrossLIQ-v1.2/Cross_Market_Liquidity.pine) · [TradingView update](TradingView-1.2.txt)
+
+- Fixed a memory limit error reproduced on Binance BTCUSDT 1H. The paired feed now omits timestamps used only to draw the chart’s own lines.
+- Rank paired levels for display near the chart’s replay cursor while continuing to track pools, gaps and sweeps across the full calculation history.
+- Skip extra matching work when the latest 15-minute closes already align and smoothing is off. Existing settings, lookbacks, alert conditions and Bitcoin stabilization are unchanged.
+
 ## 1.1 (2026-12-27)
 
 [Source at tv-CrossLIQ-v1.1](https://github.com/345-strategies/cross-market-liquidity/blob/tv-CrossLIQ-v1.1/Cross_Market_Liquidity.pine)
